@@ -1,0 +1,1896 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lantern Vale — an open-world lantern festival adventure</title>
+<style>
+  /* One self-contained file: no network, no assets, no build step. */
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #f2d7c9; }
+  #game { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  #game:active { cursor: grabbing; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+"use strict";
+/* =====================================================================
+   LANTERN VALE — an isometric open-world lantern festival adventure
+   ---------------------------------------------------------------------
+   You are the Lantern Keeper's apprentice. Twelve festival flames have
+   scattered across the vale on the eve of the Lantern Festival. Walk
+   the roads, sail Mirror Lake, visit every landmark and gather the
+   flames before you light the Great Lantern at the hill shrine.
+
+   The vale is drawn as a quiet geometric diorama: isometric projection,
+   low-saturation pastel faces, soft shadows and a floating-island slab
+   of land adrift in a gradient sky. Every building, tree and lantern is
+   painted procedurally on canvas at runtime — no images, no network.
+
+   Structure of this file
+     1. Config & small utilities (seeded RNG so the world is stable)
+     2. World data: landmarks, roads, river, buildings, flora
+     3. Isometric projection & the pre-rendered terrain layer
+     4. Scenery painters (iso houses, trees, windmill, lighthouse, ...)
+     5. Entities: player, NPCs, boat, animals, particles
+     6. Input (keyboard, mouse drag / click-to-walk / wheel zoom)
+     7. Simulation update (movement, collision, quests, day cycle)
+     8. Rendering (sky, world, lighting, HUD, minimap, dialogue)
+   ===================================================================== */
+
+/* ---------------- 1. Config & utilities ---------------- */
+const WORLD = { w: 4400, h: 3100 };            // world size in units
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+let viewW = 0, viewH = 0, dpr = 1;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  viewW = window.innerWidth; viewH = window.innerHeight;
+  canvas.width = Math.round(viewW * dpr);
+  canvas.height = Math.round(viewH * dpr);
+}
+window.addEventListener("resize", resize); resize();
+
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const dist2 = (ax, ay, bx, by) => { const dx = ax - bx, dy = ay - by; return dx * dx + dy * dy; };
+const TAU = Math.PI * 2;
+
+/* Deterministic RNG: the vale looks identical on every visit. */
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261224);
+const rr = (a, b) => a + rng() * (b - a);       // random in range (world gen)
+const pick = arr => arr[Math.floor(rng() * arr.length)];
+
+/* Pastel palette — low saturation, warm paper tones. */
+const PAL = {
+  ink: "#4a4356", paper: "#fdf6ec", cream: "#f7ead2",
+  coral: "#e08a76", rose: "#e5a9a0", blush: "#f2c4b8",
+  sage: "#a8c3a0", mint: "#bcd8b8", pine: "#7fa58c", deepPine: "#5d8577",
+  sky: "#b9d6e2", water: "#9fc9d8", deepWater: "#7fb2c9",
+  sand: "#ecd9b8", lilac: "#c3b2d9", lavender: "#b7a6d9",
+  gold: "#e9b872", amber: "#e8a24d", stone: "#cbb9a8",
+};
+
+/* Mix two hex colours (t = 0..1 toward b). Used for face shading. */
+function mix(a, b, t) {
+  const pa = parseInt(a.slice(1), 16), pb = parseInt(b.slice(1), 16);
+  const r = Math.round(lerp(pa >> 16, pb >> 16, t));
+  const g = Math.round(lerp(pa >> 8 & 255, pb >> 8 & 255, t));
+  const bl = Math.round(lerp(pa & 255, pb & 255, t));
+  return "rgb(" + r + "," + g + "," + bl + ")";
+}
+const shade = (col, t) => t >= 0 ? mix(col, "#ffffff", t) : mix(col, "#4a4356", -t);
+
+/* Distance from a point to a polyline (river banks, roads). */
+function distToPath(px, py, path) {
+  let best = Infinity;
+  for (let i = 0; i < path.length - 1; i++) {
+    const [ax, ay] = path[i], [bx, by] = path[i + 1];
+    const dx = bx - ax, dy = by - ay;
+    const t = clamp(((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy), 0, 1);
+    const d = dist2(px, py, ax + dx * t, ay + dy * t);
+    if (d < best) best = d;
+  }
+  return Math.sqrt(best);
+}
+function roundedRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+/* ---------------- 2. World data ---------------- */
+/* Landmarks double as quest destinations and minimap markers. */
+const LANDMARKS = [
+  { id: "village",    name: "Ember Village",  short: "Village", x: 1900, y: 1650, r: 340 },
+  { id: "windmill",   name: "Windmill Fields",short: "Mill",    x: 980,  y: 1080, r: 310 },
+  { id: "peaks",      name: "Mistral Peaks",  short: "Peaks",   x: 760,  y: 430,  r: 430 },
+  { id: "shrine",     name: "Lantern Shrine", short: "Shrine",  x: 3560, y: 760,  r: 330 },
+  { id: "forest",     name: "Pinewood Forest",short: "Forest",  x: 3380, y: 1180, r: 430 },
+  { id: "harbor",     name: "Gull Harbor",    short: "Harbor",  x: 2830, y: 2200, r: 330 },
+  { id: "lighthouse", name: "Beacon Point",   short: "Beacon",  x: 3980, y: 1980, r: 310 },
+  { id: "lake",       name: "Mirror Lake",    short: "Lake",    x: 3450, y: 2450, r: 470 },
+];
+
+/* The river runs from the peaks, past the village, into Mirror Lake. */
+const RIVER = [[1180,120],[1420,420],[1750,700],[2120,950],[2400,1280],
+               [2560,1620],[2680,1960],[2920,2260],[3220,2400]];
+const LAKE = { x: 3520, y: 2480, rx: 760, ry: 430, rot: -0.18 };
+const BRIDGE = { x: 2445, y: 1315, angle: -0.62, r: 165 }; // road crossing
+
+/* Pale roads stitch every landmark into one traversable network. */
+const ROADS = [
+  [[1900,1650],[1600,1420],[1280,1220],[980,1080]],                    // village -> mill
+  [[1900,1650],[2180,1460],[2445,1315],[2820,1080],[3220,880],[3560,760]], // village -> shrine (bridge)
+  [[1900,1650],[2250,1850],[2580,2050],[2830,2200]],                   // village -> harbor
+  [[2830,2200],[3300,2120],[3700,2030],[3980,1980]],                   // harbor -> beacon
+  [[980,1080],[900,760],[800,520]],                                    // mill -> peaks cabin
+  [[1900,1650],[1880,2050],[1860,2480],[2100,2780]],                   // village -> south meadow
+  [[3560,760],[3480,1120],[3300,1500],[3060,1900],[2830,2200]],        // shrine -> harbor (forest trail)
+];
+
+const HOUSES = [];   // {x,y,w,d,h,roof,wall,pyramid}
+const ROOFS = ["#d98a76", "#c97b6d", "#e0a184", "#9db38f", "#7fa8a0", "#b08bb0", "#d9b078"];
+const WALLS = ["#f7ead2", "#f3e3c8", "#fdf3e0", "#f0dcc0", "#f6e7d8"];
+function addHouse(x, y, w, d, h, roof, wall) {
+  HOUSES.push({ x, y, w, d, h: h || rr(78, 118),
+    roof: roof || pick(ROOFS), wall: wall || pick(WALLS),
+    pyramid: rng() < 0.3, chimney: rng() < 0.6, seed: rng() * TAU });
+}
+/* Ember Village: a ring of cottages around the plaza. */
+for (let i = 0; i < 11; i++) {
+  const a = (i / 11) * TAU + rr(-0.1, 0.1), rad = rr(260, 370);
+  addHouse(1900 + Math.cos(a) * rad, 1650 + Math.sin(a) * rad * 0.8, rr(110, 155), rr(95, 130));
+}
+addHouse(1900, 1310, 205, 160, 140, "#b08bb0", "#fdf3e0");    // village hall
+addHouse(1130, 1290, 125, 105); addHouse(855, 1330, 110, 92); // mill farmhouses
+addHouse(800, 560, 118, 96, 92, "#7fa8a0");                   // peaks cabin
+addHouse(2655, 2045, 125, 102); addHouse(2615, 2340, 112, 94); addHouse(3010, 2015, 108, 90); // harbor
+addHouse(3375, 905, 112, 92, 96, "#b08bb0");                  // shrine keeper's house
+addHouse(1560, 2380, 118, 96); addHouse(2150, 2720, 108, 90); // south meadow farms
+
+/* Trees are scattered by biome, avoiding roads, water and buildings. */
+const TREES = [];    // {x,y,s,kind} kind: pine | round | blossom | autumn
+function inLake(x, y, pad) {
+  const dx = x - LAKE.x, dy = y - LAKE.y;
+  const c = Math.cos(-LAKE.rot), s = Math.sin(-LAKE.rot);
+  const lx = (dx * c - dy * s) / (LAKE.rx + (pad || 0));
+  const ly = (dx * s + dy * c) / (LAKE.ry + (pad || 0));
+  return lx * lx + ly * ly < 1;
+}
+function treeSpotOk(x, y) {
+  if (x < 70 || y < 70 || x > WORLD.w - 70 || y > WORLD.h - 70) return false;
+  if (distToPath(x, y, RIVER) < 125) return false;
+  if (inLake(x, y, 30)) return false;
+  for (const road of ROADS) if (distToPath(x, y, road) < 82) return false;
+  for (const h of HOUSES) if (dist2(x, y, h.x, h.y) < 155 * 155) return false;
+  for (const lm of LANDMARKS) if (lm.id !== "forest" && dist2(x, y, lm.x, lm.y) < 185 * 185) return false;
+  for (const [cx, cy, cr] of [[3560, 820, 360], [1900, 1650, 330], [3980, 1980, 250], [980, 1080, 250], [2830, 2200, 260]])
+    if (dist2(x, y, cx, cy) < cr * cr) return false;   // landmark clearings
+  return true;
+}
+function scatterTrees(cx, cy, spreadX, spreadY, count, kinds) {
+  let placed = 0, guard = 0;
+  while (placed < count && guard++ < count * 30) {
+    const x = cx + rr(-spreadX, spreadX), y = cy + rr(-spreadY, spreadY);
+    if (!treeSpotOk(x, y)) continue;
+    TREES.push({ x, y, s: rr(0.6, 1.08), kind: pick(kinds), sway: rr(0, TAU) });
+    placed++;
+  }
+}
+scatterTrees(3450, 620, 800, 540, 165, ["pine","pine","pine","round"]);   // Pinewood Forest
+scatterTrees(700, 920, 640, 500, 120, ["pine","pine","round"]);          // peak foothills
+scatterTrees(1500, 2420, 920, 540, 105, ["round","round","autumn","blossom"]); // south meadow
+scatterTrees(2300, 580, 820, 430, 85, ["round","pine","blossom"]);       // north hills
+scatterTrees(4080, 1320, 300, 540, 75, ["pine","round"]);                // east shore
+scatterTrees(480, 1950, 400, 720, 85, ["round","autumn","pine"]);        // west woods
+scatterTrees(1900, 1650, 780, 640, 42, ["round","blossom"]);             // village green
+
+const ROCKS = [];
+for (let i = 0; i < 120; i++) {
+  const x = rr(90, WORLD.w - 90), y = rr(90, WORLD.h - 90);
+  if (treeSpotOk(x, y)) ROCKS.push({ x, y, s: rr(0.5, 1.7), a: rr(0, TAU) });
+}
+/* Faceted peaks ringing Mistral Peaks (geometric pyramids). */
+const PEAKS = [
+  { x: 420, y: 300, r: 330, h: 430 }, { x: 760, y: 210, r: 390, h: 540 },
+  { x: 1120, y: 330, r: 300, h: 400 }, { x: 590, y: 560, r: 240, h: 300 },
+  { x: 980, y: 580, r: 210, h: 260 }, { x: 260, y: 620, r: 200, h: 240 },
+];
+const LAMPS = [];    // glowing street lanterns along the roads
+for (const road of ROADS) {
+  for (let i = 0; i < road.length - 1; i++) {
+    const [ax, ay] = road[i], [bx, by] = road[i + 1];
+    const len = Math.hypot(bx - ax, by - ay), steps = Math.floor(len / 340);
+    for (let s = 1; s <= steps; s++) {
+      const t = s / (steps + 1);
+      LAMPS.push({ x: lerp(ax, bx, t) + rr(-48, 48), y: lerp(ay, by, t) + rr(-48, 48) });
+    }
+  }
+}
+const SIGNS = [      // wooden signposts at junctions
+  { x: 1990, y: 1555, text: "Shrine" }, { x: 1810, y: 1555, text: "Windmill" },
+  { x: 3215, y: 835, text: "Shrine" },
+];
+const STALLS = [     // market stalls on the village plaza
+  { x: 1760, y: 1560, col: "#e08a76" }, { x: 2045, y: 1565, col: "#7fa8a0" },
+  { x: 1790, y: 1760, col: "#d9b078" }, { x: 2020, y: 1755, col: "#b08bb0" },
+];
+
+/* The twelve scattered festival flames (the main collectible). */
+const FLAME_SPOTS = [
+  [1900,1555],[1050,950],[760,470],[3560,655],[3300,1150],[2830,2115],
+  [3980,1885],[2445,1235],[1500,2550],[2300,555],[420,1750],[3520,2480],
+];
+
+/* ---------------- 3. Isometric projection & terrain layer ---------------- */
+/* Classic 2:1 isometric: screenX from (x - y), screenY from (x + y) / 2.
+   Height z lifts a point straight up the screen. */
+const ISO_X = 0.7071, ISO_Y = 0.3536;
+const cam = { x: 1900, y: 1650, zoom: 0.52, panX: 0, panY: 0 };
+function iso(x, y, z) {
+  return [
+    viewW / 2 + ((x - y) - (cam.x - cam.y)) * ISO_X * cam.zoom + cam.panX,
+    viewH / 2 + ((x + y) - (cam.x + cam.y)) * ISO_Y * cam.zoom - (z || 0) * cam.zoom + cam.panY,
+  ];
+}
+/* Inverse projection for click-to-walk (ground plane, z = 0). */
+function unIso(sx, sy) {
+  const dx = (sx - viewW / 2 - cam.panX) / (ISO_X * cam.zoom) + (cam.x - cam.y);
+  const dy = (sy - viewH / 2 - cam.panY) / (ISO_Y * cam.zoom) + (cam.x + cam.y);
+  return [(dx + dy) / 2, (dy - dx) / 2];
+}
+function poly(g, pts, fill) {
+  g.beginPath();
+  g.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) g.lineTo(pts[i][0], pts[i][1]);
+  g.closePath();
+  if (fill) { g.fillStyle = fill; g.fill(); }
+}
+function softShadow(g, sx, sy, rx, ry, alpha) {
+  g.save();
+  g.globalAlpha = alpha;
+  g.fillStyle = "#5a4a63";
+  g.beginPath(); g.ellipse(sx, sy, rx, ry, 0, 0, TAU); g.fill();
+  g.restore();
+}
+
+/* The terrain is painted once into an off-screen canvas in iso space;
+   the frame loop just blits the visible slice of it. */
+const TERRAIN_PAD = 260, TERRAIN_MARGIN = 1050;  // meadow apron beyond the playable vale
+const terrain = document.createElement("canvas");
+terrain.width = Math.ceil((WORLD.w + WORLD.h + TERRAIN_MARGIN * 2) * ISO_X) + TERRAIN_PAD * 2;
+terrain.height = Math.ceil((WORLD.w + WORLD.h + TERRAIN_MARGIN * 2) * ISO_Y) + TERRAIN_PAD * 2 + 260;
+const T_OX = (WORLD.h + TERRAIN_MARGIN * 2) * ISO_X + TERRAIN_PAD;
+const T_OY = TERRAIN_PAD;
+function tIso(x, y, z) {
+  return [(x - y) * ISO_X + T_OX, (x + y) * ISO_Y + T_OY - (z || 0)];
+}
+function paintTerrain() {
+  const g = terrain.getContext("2d");
+  const M = TERRAIN_MARGIN;
+  const corners = [tIso(-M, -M), tIso(WORLD.w + M, -M), tIso(WORLD.w + M, WORLD.h + M), tIso(-M, WORLD.h + M)];
+
+  /* Floating-island slab: earthen cliff faces under the two front edges. */
+  const drop = 150;
+  const cliffL = [corners[3], corners[2], [corners[2][0], corners[2][1] + drop],
+                  [corners[3][0], corners[3][1] + drop]];
+  const cliffR = [corners[2], corners[1], [corners[1][0], corners[1][1] + drop],
+                  [corners[2][0], corners[2][1] + drop]];
+  poly(g, cliffL, "#c9a189"); poly(g, cliffR, "#b78f76");
+  /* strata lines on the cliffs */
+  g.strokeStyle = "rgba(120,85,70,0.35)"; g.lineWidth = 3;
+  for (const f of [0.3, 0.55, 0.8]) {
+    g.beginPath();
+    g.moveTo(corners[3][0], corners[3][1] + drop * f);
+    g.lineTo(corners[2][0], corners[2][1] + drop * f);
+    g.lineTo(corners[1][0], corners[1][1] + drop * f);
+    g.stroke();
+  }
+  /* tapering underside point, far below */
+  const tipX = corners[2][0], tipY = corners[2][1] + drop + 330;
+  poly(g, [[corners[3][0], corners[3][1] + drop], [corners[2][0], corners[2][1] + drop], [tipX, tipY]], "#a87f68");
+  poly(g, [[corners[2][0], corners[2][1] + drop], [corners[1][0], corners[1][1] + drop], [tipX, tipY]], "#96705c");
+
+  /* Meadow top: soft pastel gradient clipped to the island diamond. */
+  g.save();
+  poly(g, corners, null); g.clip();
+  const base = g.createLinearGradient(0, 0, terrain.width, terrain.height);
+  base.addColorStop(0, "#c6dfae"); base.addColorStop(0.45, "#b2d4a2");
+  base.addColorStop(1, "#9fc79c");
+  g.fillStyle = base; g.fillRect(0, 0, terrain.width, terrain.height);
+
+  /* tonal meadow patches */
+  const patchCols = ["#d8eabb", "#b2d3a2", "#c6e0b0", "#a4c99b", "#e3efc2"];
+  for (let i = 0; i < 420; i++) {
+    const [px, py] = tIso(rr(-TERRAIN_MARGIN, WORLD.w + TERRAIN_MARGIN), rr(-TERRAIN_MARGIN, WORLD.h + TERRAIN_MARGIN));
+    g.fillStyle = patchCols[i % patchCols.length];
+    g.globalAlpha = rr(0.14, 0.3);
+    g.beginPath();
+    g.ellipse(px, py, rr(70, 330), rr(35, 165), rr(-0.4, 0.4), 0, TAU);
+    g.fill();
+  }
+  g.globalAlpha = 1;
+  /* biome washes: forest floor, peak scree, west woods */
+  const wash = (cx, cy, rx, ry, col, a) => {
+    const [px, py] = tIso(cx, cy);
+    g.fillStyle = col; g.globalAlpha = a;
+    g.beginPath(); g.ellipse(px, py, rx, ry, 0, 0, TAU); g.fill(); g.globalAlpha = 1;
+  };
+  wash(3450, 620, 760, 380, "#8fb996", 0.45);
+  wash(650, 420, 780, 390, "#c4c9b8", 0.55);
+  wash(480, 1950, 480, 560, "#93ba92", 0.4);
+  wash(4080, 1350, 360, 450, "#93ba92", 0.35);
+  wash(3560, 760, 420, 210, "#d9cbe8", 0.35);   // shrine hill lilac wash
+
+  /* farm fields as iso quads with crop rows */
+  function field(x, y, w, d, col, rowCol) {
+    const pts = [tIso(x, y), tIso(x + w, y), tIso(x + w, y + d), tIso(x, y + d)];
+    poly(g, pts, col);
+    g.strokeStyle = rowCol; g.lineWidth = 3; g.globalAlpha = 0.55;
+    for (let i = 1; i < 9; i++) {
+      const t = i / 9;
+      const a = tIso(x + w * t, y), b = tIso(x + w * t, y + d);
+      g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+    }
+    g.globalAlpha = 1;
+  }
+  field(620, 1180, 620, 430, "#eed9a4", "#dcbd7e");    // wheat by the mill
+  field(3160, 480, 560, 330, "#c9b8e4", "#ab97d4");    // lavender by the shrine
+  field(1240, 2620, 640, 360, "#cfe0ae", "#aec98d");   // south greens
+  field(2280, 2380, 480, 320, "#f0d9b0", "#dec08c");   // south-east fallow
+
+  /* village plaza: pale stone diamond with a ring */
+  const plaza = [tIso(1900, 1330), tIso(2220, 1650), tIso(1900, 1970), tIso(1580, 1650)];
+  poly(g, plaza, "#f0e2c8");
+  g.strokeStyle = "#dcc49e"; g.lineWidth = 5;
+  g.beginPath();
+  plaza.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]));
+  g.closePath(); g.stroke();
+
+  /* roads: wide pale ribbon, lighter heart, dashed centre stitching */
+  function ribbon(path, width, col, alpha) {
+    g.strokeStyle = col; g.lineWidth = width; g.lineCap = "round"; g.lineJoin = "round";
+    g.globalAlpha = alpha;
+    g.beginPath();
+    path.forEach(([x, y], i) => {
+      const [px, py] = tIso(x, y);
+      i ? g.lineTo(px, py) : g.moveTo(px, py);
+    });
+    g.stroke(); g.globalAlpha = 1;
+  }
+  for (const road of ROADS) ribbon(road, 58, "#e6d2ac", 0.9);
+  for (const road of ROADS) ribbon(road, 42, "#f2e3c2", 1);
+  g.setLineDash([16, 22]);
+  for (const road of ROADS) ribbon(road, 4, "#cdb287", 0.8);
+  g.setLineDash([]);
+
+  /* river: sandy bank, pastel water, bright thread of current */
+  ribbon(RIVER, 150, "#ecdcba", 1);
+  ribbon(RIVER, 118, PAL.water, 1);
+  ribbon(RIVER, 74, "#b5d9e4", 0.9);
+  g.setLineDash([26, 40]);
+  ribbon(RIVER, 5, "#e8f4f6", 0.75);
+  g.setLineDash([]);
+
+  /* Mirror Lake: sampled ellipse, layered shallows */
+  function lakeLayer(scale, col, alpha) {
+    g.fillStyle = col; g.globalAlpha = alpha;
+    g.beginPath();
+    for (let i = 0; i <= 48; i++) {
+      const a = i / 48 * TAU;
+      const lx = Math.cos(a) * LAKE.rx * scale, ly = Math.sin(a) * LAKE.ry * scale;
+      const x = LAKE.x + lx * Math.cos(LAKE.rot) - ly * Math.sin(LAKE.rot);
+      const y = LAKE.y + lx * Math.sin(LAKE.rot) + ly * Math.cos(LAKE.rot);
+      const [px, py] = tIso(x, y);
+      i ? g.lineTo(px, py) : g.moveTo(px, py);
+    }
+    g.closePath(); g.fill(); g.globalAlpha = 1;
+  }
+  lakeLayer(1.07, "#ecdcba", 1);
+  lakeLayer(1.0, PAL.water, 1);
+  lakeLayer(0.82, "#b5d9e4", 0.85);
+  lakeLayer(0.55, "#cbe6ec", 0.7);
+
+  /* scattered flower flecks */
+  const flecks = ["#f2c4b8", "#fdf6ec", "#e9b872", "#c3b2d9"];
+  for (let i = 0; i < 900; i++) {
+    const x = rr(-700, WORLD.w + 700), y = rr(-700, WORLD.h + 700);
+    if (distToPath(x, y, RIVER) < 85 || inLake(x, y, 0)) continue;
+    const [px, py] = tIso(x, y);
+    g.fillStyle = flecks[i % flecks.length];
+    g.globalAlpha = rr(0.35, 0.8);
+    g.beginPath(); g.arc(px, py, rr(2, 4.5), 0, TAU); g.fill();
+  }
+  g.globalAlpha = 1;
+  g.restore();
+
+  /* crisp rim light along the island's top edges */
+  g.strokeStyle = "rgba(253,246,236,0.85)"; g.lineWidth = 4; g.lineJoin = "round";
+  g.beginPath();
+  corners.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]));
+  g.closePath(); g.stroke();
+}
+paintTerrain();
+
+/* ---------------- 4. Scenery painters ---------------- */
+/* All painters draw in screen space from iso-projected points; sizes are
+   world units scaled by cam.zoom. `night` (0..1) drives window glow. */
+let nightF = 0;               // 0 = day, 1 = deep night (set each frame)
+let timeNow = 0;              // seconds, for sway / sails / sparkles
+
+/* An isometric box: top face lightest, south face mid, east face shaded. */
+function isoBox(x, y, w, d, h, wall, zBase) {
+  const z = zBase || 0, hw = w / 2, hd = d / 2;
+  const A = iso(x - hw, y - hd, z), B = iso(x + hw, y - hd, z);
+  const C = iso(x + hw, y + hd, z), D = iso(x - hw, y + hd, z);
+  const At = iso(x - hw, y - hd, z + h), Bt = iso(x + hw, y - hd, z + h);
+  const Ct = iso(x + hw, y + hd, z + h), Dt = iso(x - hw, y + hd, z + h);
+  poly(ctx, [D, C, Ct, Dt], shade(wall, -0.04));        // south face
+  poly(ctx, [B, C, Ct, Bt], shade(wall, -0.16));        // east face
+  poly(ctx, [At, Bt, Ct, Dt], shade(wall, 0.14));       // top face
+  return { A, B, C, D, At, Bt, Ct, Dt };
+}
+/* A point on a box face: u along the face, v up the wall (0..1). */
+function facePoint(p0, p1, h, u, v) {
+  const bx = lerp(p0[0], p1[0], u), by = lerp(p0[1], p1[1], u);
+  return [bx, by - h * cam.zoom * v];
+}
+function drawWindow(p0, p1, h, u, v, wFrac, hFrac) {
+  const pts = [
+    facePoint(p0, p1, h, u - wFrac, v), facePoint(p0, p1, h, u + wFrac, v),
+    facePoint(p0, p1, h, u + wFrac, v + hFrac), facePoint(p0, p1, h, u - wFrac, v + hFrac),
+  ];
+  const glow = nightF > 0.25;
+  poly(ctx, pts, glow ? "#ffd98f" : "#a9c8d4");
+  if (glow) {
+    ctx.save(); ctx.globalAlpha = 0.35 * nightF; ctx.fillStyle = "#ffca7a";
+    const cx = (pts[0][0] + pts[2][0]) / 2, cy = (pts[0][1] + pts[2][1]) / 2;
+    ctx.beginPath(); ctx.arc(cx, cy, 16 * cam.zoom + 6, 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+  /* mullion cross */
+  ctx.strokeStyle = "rgba(74,67,86,0.45)"; ctx.lineWidth = Math.max(1, 1.6 * cam.zoom);
+  ctx.beginPath();
+  const mTop = facePoint(p0, p1, h, u, v + hFrac), mBot = facePoint(p0, p1, h, u, v);
+  ctx.moveTo(mTop[0], mTop[1]); ctx.lineTo(mBot[0], mBot[1]); ctx.stroke();
+}
+
+function drawHouse(hs) {
+  const [sx, sy] = iso(hs.x, hs.y, 0);
+  softShadow(ctx, sx + 14 * cam.zoom, sy + 8 * cam.zoom,
+             hs.w * 0.72 * cam.zoom, hs.w * 0.34 * cam.zoom, 0.16);
+  const box = isoBox(hs.x, hs.y, hs.w, hs.d, hs.h, hs.wall);
+  /* door + windows on the two visible faces */
+  const doorPts = [
+    facePoint(box.D, box.C, hs.h, 0.42, 0), facePoint(box.D, box.C, hs.h, 0.58, 0),
+    facePoint(box.D, box.C, hs.h, 0.58, 0.52), facePoint(box.D, box.C, hs.h, 0.42, 0.52),
+  ];
+  poly(ctx, doorPts, shade(hs.roof, -0.25));
+  drawWindow(box.D, box.C, hs.h, 0.2, 0.42, 0.09, 0.3);
+  drawWindow(box.D, box.C, hs.h, 0.8, 0.42, 0.09, 0.3);
+  drawWindow(box.B, box.C, hs.h, 0.5, 0.42, 0.13, 0.3);
+  /* roof: prism with ridge along x, or a soft pyramid */
+  const ov = 15, rh = hs.w * 0.34;
+  const e = [
+    iso(hs.x - hs.w / 2 - ov, hs.y - hs.d / 2 - ov, hs.h),
+    iso(hs.x + hs.w / 2 + ov, hs.y - hs.d / 2 - ov, hs.h),
+    iso(hs.x + hs.w / 2 + ov, hs.y + hs.d / 2 + ov, hs.h),
+    iso(hs.x - hs.w / 2 - ov, hs.y + hs.d / 2 + ov, hs.h),
+  ];
+  if (hs.pyramid) {
+    const apex = iso(hs.x, hs.y, hs.h + rh * 1.25);
+    poly(ctx, [e[3], e[2], apex], shade(hs.roof, 0.02));
+    poly(ctx, [e[2], e[1], apex], shade(hs.roof, -0.18));
+    poly(ctx, [e[1], e[0], apex], shade(hs.roof, -0.08));
+  } else {
+    const r0 = iso(hs.x - hs.w / 2 - ov * 0.4, hs.y, hs.h + rh);
+    const r1 = iso(hs.x + hs.w / 2 + ov * 0.4, hs.y, hs.h + rh);
+    poly(ctx, [e[3], e[2], r1, r0], shade(hs.roof, 0.05));   // south slope
+    poly(ctx, [e[2], e[1], r1], shade(hs.roof, -0.2));       // east gable
+    poly(ctx, [e[1], e[0], r0, r1], shade(hs.roof, -0.1));   // north slope
+    ctx.strokeStyle = shade(hs.roof, 0.3); ctx.lineWidth = Math.max(1.5, 3 * cam.zoom);
+    ctx.beginPath(); ctx.moveTo(r0[0], r0[1]); ctx.lineTo(r1[0], r1[1]); ctx.stroke();
+  }
+  if (hs.chimney) {
+    isoBox(hs.x + hs.w * 0.28, hs.y - hs.d * 0.18, 20, 20, 44, "#c9a189", hs.h + rh * 0.55);
+    /* a lazy curl of smoke */
+    ctx.save(); ctx.fillStyle = "#ffffff";
+    for (let i = 0; i < 3; i++) {
+      const t = (timeNow * 0.14 + i / 3 + hs.seed) % 1;
+      const [px, py] = iso(hs.x + hs.w * 0.28 + t * 46, hs.y - hs.d * 0.18,
+                           hs.h + rh * 0.55 + 52 + t * 66);
+      ctx.globalAlpha = 0.34 * (1 - t);
+      ctx.beginPath(); ctx.arc(px, py, (7 + t * 15) * cam.zoom + 2, 0, TAU); ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+function drawTree(tr) {
+  const sway = Math.sin(timeNow * 0.9 + tr.sway) * 3.2 * cam.zoom;
+  const [sx, sy] = iso(tr.x, tr.y, 0);
+  const s = tr.s * cam.zoom;
+  softShadow(ctx, sx + 10 * s, sy + 4 * s, 34 * s, 15 * s, 0.15);
+  /* trunk */
+  ctx.strokeStyle = "#a9805f"; ctx.lineWidth = Math.max(2, 7 * s); ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + sway * 0.4, sy - 44 * s); ctx.stroke();
+  const cx = sx + sway, cy = sy - 44 * s;
+  if (tr.kind === "pine") {
+    /* three faceted tiers, each split into lit and shaded halves */
+    const tiers = [[58, 0], [44, 42], [29, 80]];
+    for (const [w, lift] of tiers) {
+      const baseY = cy - lift * s, apexY = baseY - 62 * s;
+      poly(ctx, [[cx - w * s, baseY], [cx, baseY + 9 * s], [cx, apexY]], PAL.pine);
+      poly(ctx, [[cx, baseY + 9 * s], [cx + w * s, baseY], [cx, apexY]], PAL.deepPine);
+    }
+  } else {
+    const cols = tr.kind === "blossom" ? ["#f2c4ce", "#e5a9bc", "#f7d7de"]
+      : tr.kind === "autumn" ? ["#e8b184", "#dda06e", "#f0c49c"]
+      : ["#a8c3a0", "#8fb996", "#bcd8b8"];
+    /* geometric canopy: overlapping low-poly discs */
+    const blobs = [[0, -46, 46], [-34, -24, 33], [34, -26, 35], [-14, -66, 34], [18, -62, 30]];
+    blobs.forEach(([ox, oy, r], i) => {
+      ctx.fillStyle = cols[i % cols.length];
+      ctx.beginPath();
+      const n = 7;
+      for (let k = 0; k < n; k++) {
+        const a = k / n * TAU + tr.sway;
+        const px = cx + (ox + Math.cos(a) * r) * s, py = cy + (oy + Math.sin(a) * r * 0.86) * s;
+        k ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+      }
+      ctx.closePath(); ctx.fill();
+    });
+    ctx.fillStyle = "rgba(255,255,255,0.35)";
+    ctx.beginPath(); ctx.ellipse(cx - 16 * s, cy - 66 * s, 20 * s, 11 * s, -0.5, 0, TAU); ctx.fill();
+  }
+}
+
+function drawPeak(pk) {
+  const [sx, sy] = iso(pk.x, pk.y, 0);
+  const r = pk.r * cam.zoom, h = pk.h * cam.zoom;
+  const apex = [sx + r * 0.08, sy - h];
+  const left = [sx - r, sy + r * 0.32], front = [sx + r * 0.12, sy + r * 0.52];
+  const right = [sx + r, sy + r * 0.3], back = [sx - r * 0.1, sy - r * 0.34];
+  poly(ctx, [back, left, apex], "#b9c4cf");
+  poly(ctx, [left, front, apex], "#a7b6c4");
+  poly(ctx, [front, right, apex], "#93a7ba");
+  poly(ctx, [right, back, apex], "#c6d0da");
+  /* snow cap: a smaller similar pyramid near the apex */
+  const snowAt = (p, t) => [lerp(apex[0], p[0], t), lerp(apex[1], p[1], t)];
+  poly(ctx, [snowAt(back, 0.34), snowAt(left, 0.34), apex], "#fdf6ec");
+  poly(ctx, [snowAt(left, 0.34), snowAt(front, 0.3), apex], "#f3ead9");
+  poly(ctx, [snowAt(front, 0.3), snowAt(right, 0.34), apex], "#e9dfcd");
+}
+
+function drawRock(rk) {
+  const [sx, sy] = iso(rk.x, rk.y, 0);
+  const s = rk.s * cam.zoom;
+  softShadow(ctx, sx + 6 * s, sy + 3 * s, 26 * s, 11 * s, 0.14);
+  poly(ctx, [[sx - 26 * s, sy], [sx - 6 * s, sy - 30 * s], [sx + 10 * s, sy]], "#cbb9a8");
+  poly(ctx, [[sx - 6 * s, sy - 30 * s], [sx + 24 * s, sy - 12 * s], [sx + 10 * s, sy]], "#b7a28c");
+}
+
+function drawLamp(lm) {
+  const [sx, sy] = iso(lm.x, lm.y, 0);
+  const s = cam.zoom;
+  ctx.strokeStyle = "#8a6f57"; ctx.lineWidth = Math.max(1.6, 4.5 * s); ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx, sy - 74 * s); ctx.stroke();
+  /* paper lantern head */
+  const ly = sy - 88 * s, flick = 0.9 + Math.sin(timeNow * 3 + lm.x) * 0.1;
+  if (nightF > 0.08) {
+    const glow = ctx.createRadialGradient(sx, ly, 2, sx, ly, 74 * s * flick + 18);
+    glow.addColorStop(0, "rgba(255,196,110," + 0.55 * nightF + ")");
+    glow.addColorStop(1, "rgba(255,196,110,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(sx, ly, 74 * s * flick + 18, 0, TAU); ctx.fill();
+  }
+  ctx.fillStyle = nightF > 0.2 ? "#ffd98f" : "#f7ead2";
+  ctx.beginPath(); ctx.ellipse(sx, ly, 13 * s + 2, 16 * s + 2, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = "rgba(160,110,80,0.6)"; ctx.lineWidth = Math.max(1, 1.6 * s);
+  for (const f of [-0.55, 0, 0.55]) {
+    ctx.beginPath();
+    ctx.ellipse(sx, ly, Math.max(2, 13 * s * Math.abs(f) + 1), 16 * s + 2, 0, 0, TAU);
+    ctx.stroke();
+  }
+}
+
+function drawSign(sg) {
+  const [sx, sy] = iso(sg.x, sg.y, 0);
+  const s = cam.zoom;
+  ctx.strokeStyle = "#8a6f57"; ctx.lineWidth = Math.max(1.6, 5 * s); ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx, sy - 58 * s); ctx.stroke();
+  ctx.fillStyle = "#e8d5b5";
+  roundedRect(ctx, sx - 34 * s - 8, sy - 92 * s - 8, 68 * s + 16, 30 * s + 10, 6);
+  ctx.fill();
+  ctx.fillStyle = PAL.ink;
+  ctx.font = "600 " + Math.max(10, 17 * s) + "px Georgia, serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(sg.text, sx, sy - 77 * s - 3);
+}
+
+function drawStall(st) {
+  const box = isoBox(st.x, st.y, 96, 72, 52, "#e8d5b5");
+  /* striped awning */
+  const ov = 14;
+  const e = [
+    iso(st.x - 48 - ov, st.y - 36 - ov, 96), iso(st.x + 48 + ov, st.y - 36 - ov, 96),
+    iso(st.x + 48 + ov, st.y + 36 + ov, 96), iso(st.x - 48 - ov, st.y + 36 + ov, 96),
+  ];
+  const ridge0 = iso(st.x - 48, st.y, 128), ridge1 = iso(st.x + 48, st.y, 128);
+  for (let i = 0; i < 5; i++) {
+    const t0 = i / 5, t1 = (i + 1) / 5;
+    const lerpP = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t)];
+    poly(ctx, [lerpP(e[3], e[2], t0), lerpP(e[3], e[2], t1),
+               lerpP(ridge0, ridge1, t1), lerpP(ridge0, ridge1, t0)],
+         i % 2 ? PAL.paper : st.col);
+  }
+  poly(ctx, [e[2], e[1], ridge1], shade(st.col, -0.18));
+  /* crates of festival goods */
+  isoBox(st.x - 26, st.y + 44, 30, 26, 24, "#d9b078");
+  isoBox(st.x + 24, st.y + 46, 26, 24, 20, "#c9a189");
+  void box;
+}
+
+function drawWindmill() {
+  const x = 980, y = 1080;
+  const [sx, sy] = iso(x, y, 0);
+  softShadow(ctx, sx + 26 * cam.zoom, sy + 10 * cam.zoom, 110 * cam.zoom, 48 * cam.zoom, 0.16);
+  /* tapered tower as two iso faces */
+  const bw = 92, tw = 58, h = 300;
+  const bL = iso(x - bw, y + bw * 0.55, 0), bC = iso(x, y + bw * 1.05, 0), bR = iso(x + bw, y + bw * 0.55, 0);
+  const tL = iso(x - tw, y + tw * 0.55, h), tC = iso(x, y + tw * 1.05, h), tR = iso(x + tw, y + tw * 0.55, h);
+  poly(ctx, [bL, bC, tC, tL], "#f3e3c8");
+  poly(ctx, [bC, bR, tR, tC], "#e3cdaa");
+  drawWindow(bL, bC, h, 0.5, 0.55, 0.16, 0.16);
+  const door = [facePoint(bL, bC, h, 0.36, 0), facePoint(bL, bC, h, 0.64, 0),
+                facePoint(bL, bC, h, 0.64, 0.3), facePoint(bL, bC, h, 0.36, 0.3)];
+  poly(ctx, door, "#a9805f");
+  /* conical cap */
+  const capApex = iso(x, y + tw * 0.55, h + 96);
+  poly(ctx, [tL, tC, capApex], "#d98a76");
+  poly(ctx, [tC, tR, capApex], "#c97b6d");
+  /* four lattice sails turning slowly in the screen plane */
+  const hub = iso(x, y + tw * 0.9, h + 34);
+  const ang = timeNow * 0.22;
+  ctx.save();
+  ctx.translate(hub[0], hub[1]);
+  for (let i = 0; i < 4; i++) {
+    ctx.save(); ctx.rotate(ang + i * Math.PI / 2);
+    const L = 196 * cam.zoom, W = 40 * cam.zoom;
+    poly(ctx, [[0, 0], [L, -W * 0.32], [L, W * 0.68], [10 * cam.zoom, W * 0.3]], "rgba(253,246,236,0.94)");
+    ctx.strokeStyle = "#b7a28c"; ctx.lineWidth = Math.max(1.4, 3.4 * cam.zoom);
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(L, 0); ctx.stroke();
+    ctx.lineWidth = Math.max(1, 1.8 * cam.zoom);
+    for (const f of [0.35, 0.6, 0.85]) {
+      ctx.beginPath();
+      ctx.moveTo(L * f, -W * 0.32 * f); ctx.lineTo(L * f, W * 0.68 * f);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  ctx.fillStyle = "#a9805f";
+  ctx.beginPath(); ctx.arc(0, 0, 11 * cam.zoom + 2, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+function drawLighthouse() {
+  const x = 3980, y = 1980;
+  const [sx, sy] = iso(x, y, 0);
+  softShadow(ctx, sx + 30 * cam.zoom, sy + 10 * cam.zoom, 96 * cam.zoom, 42 * cam.zoom, 0.16);
+  isoBox(x, y, 150, 150, 34, "#cbb9a8");                    // stone plinth
+  /* striped tapered tower */
+  const bands = 5, bandH = 66;
+  for (let i = 0; i < bands; i++) {
+    const w0 = lerp(58, 40, i / bands), w1 = lerp(58, 40, (i + 1) / bands);
+    const z0 = 34 + i * bandH, z1 = z0 + bandH;
+    const col = i % 2 ? PAL.paper : PAL.coral;
+    const l0 = iso(x - w0, y + w0 * 0.55, z0), c0 = iso(x, y + w0 * 1.05, z0), r0 = iso(x + w0, y + w0 * 0.55, z0);
+    const l1 = iso(x - w1, y + w1 * 0.55, z1), c1 = iso(x, y + w1 * 1.05, z1), r1 = iso(x + w1, y + w1 * 0.55, z1);
+    poly(ctx, [l0, c0, c1, l1], shade(col, -0.03));
+    poly(ctx, [c0, r0, r1, c1], shade(col, -0.17));
+  }
+  const topZ = 34 + bands * bandH;
+  isoBox(x, y + 22, 104, 104, 16, "#8a7a8c", topZ);        // gallery deck
+  /* lamp room + cap */
+  const lampZ = topZ + 16;
+  isoBox(x, y + 22, 62, 62, 58, nightF > 0.2 ? "#ffd98f" : "#b9d6e2", lampZ);
+  const capApex = iso(x, y + 22, lampZ + 118);
+  const capL = iso(x - 48, y + 22 + 26, lampZ + 58), capC = iso(x, y + 22 + 50, lampZ + 58);
+  const capR = iso(x + 48, y + 22 + 26, lampZ + 58);
+  poly(ctx, [capL, capC, capApex], "#7d6a86");
+  poly(ctx, [capC, capR, capApex], "#6b5a76");
+  /* sweeping beam after dusk */
+  if (nightF > 0.15) {
+    const lamp = iso(x, y + 22, lampZ + 30);
+    const a = timeNow * 0.35;
+    for (const dir of [a, a + Math.PI]) {
+      const ex = lamp[0] + Math.cos(dir) * 620 * cam.zoom;
+      const ey = lamp[1] + Math.sin(dir) * 150 * cam.zoom;
+      const grad = ctx.createLinearGradient(lamp[0], lamp[1], ex, ey);
+      grad.addColorStop(0, "rgba(255,222,150," + 0.5 * nightF + ")");
+      grad.addColorStop(1, "rgba(255,222,150,0)");
+      ctx.fillStyle = grad;
+      poly(ctx, [lamp, [ex, ey - 42 * cam.zoom], [ex, ey + 42 * cam.zoom]], null);
+      ctx.fill();
+    }
+    const glow = ctx.createRadialGradient(lamp[0], lamp[1], 2, lamp[0], lamp[1], 90 * cam.zoom + 20);
+    glow.addColorStop(0, "rgba(255,214,140," + 0.65 * nightF + ")");
+    glow.addColorStop(1, "rgba(255,214,140,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(lamp[0], lamp[1], 90 * cam.zoom + 20, 0, TAU); ctx.fill();
+  }
+}
+
+function drawTorii(x, y, scale) {
+  const [sx, sy] = iso(x, y, 0);
+  const s = cam.zoom * (scale || 1);
+  softShadow(ctx, sx + 16 * s, sy + 6 * s, 96 * s, 34 * s, 0.15);
+  ctx.fillStyle = "#d97a68";
+  /* pillars, slightly tapered */
+  for (const off of [-64, 64]) {
+    poly(ctx, [[sx + (off - 13) * s, sy], [sx + (off + 13) * s, sy],
+               [sx + (off + 10) * s, sy - 196 * s], [sx + (off - 10) * s, sy - 196 * s]],
+         off < 0 ? "#d97a68" : "#c96a58");
+  }
+  /* lower beam */
+  poly(ctx, [[sx - 92 * s, sy - 148 * s], [sx + 92 * s, sy - 148 * s],
+             [sx + 92 * s, sy - 128 * s], [sx - 92 * s, sy - 128 * s]], "#d97a68");
+  /* top beam with a gentle upward curve at the ends */
+  ctx.beginPath();
+  ctx.moveTo(sx - 128 * s, sy - 224 * s);
+  ctx.quadraticCurveTo(sx, sy - 196 * s, sx + 128 * s, sy - 224 * s);
+  ctx.lineTo(sx + 128 * s, sy - 196 * s);
+  ctx.quadraticCurveTo(sx, sy - 172 * s, sx - 128 * s, sy - 196 * s);
+  ctx.closePath(); ctx.fillStyle = "#e08a76"; ctx.fill();
+  /* centre plaque */
+  ctx.fillStyle = "#f7ead2";
+  ctx.fillRect(sx - 11 * s, sy - 196 * s, 22 * s, 44 * s);
+}
+
+let greatLanternLit = false;
+function drawShrine() {
+  const x = 3560, y = 760;
+  /* stepped stone platform */
+  isoBox(x, y + 60, 430, 340, 26, "#d8c6ae");
+  isoBox(x, y + 40, 360, 280, 26, "#e2d2ba", 26);
+  /* shrine hall */
+  const hall = isoBox(x, y - 30, 230, 170, 128, "#fdf3e0", 52);
+  drawWindow(hall.D, hall.C, 128, 0.24, 0.4, 0.1, 0.34);
+  drawWindow(hall.D, hall.C, 128, 0.76, 0.4, 0.1, 0.34);
+  const door = [facePoint(hall.D, hall.C, 128, 0.42, 0), facePoint(hall.D, hall.C, 128, 0.58, 0),
+                facePoint(hall.D, hall.C, 128, 0.58, 0.62), facePoint(hall.D, hall.C, 128, 0.42, 0.62)];
+  poly(ctx, door, "#8a6f57");
+  /* sweeping curved roof, two tiers */
+  for (const [w, d, z, rh, col] of [[300, 230, 180, 74, "#7d8fa8"], [210, 160, 252, 56, "#8fa2ba"]]) {
+    const e = [
+      iso(x - w / 2, y - 30 - d / 2, z), iso(x + w / 2, y - 30 - d / 2, z),
+      iso(x + w / 2, y - 30 + d / 2, z), iso(x - w / 2, y - 30 + d / 2, z),
+    ];
+    const r0 = iso(x - w / 2 + 30, y - 30, z + rh), r1 = iso(x + w / 2 - 30, y - 30, z + rh);
+    poly(ctx, [e[3], e[2], r1, r0], shade(col, 0.06));
+    poly(ctx, [e[2], e[1], r1], shade(col, -0.18));
+    poly(ctx, [e[1], e[0], r0, r1], shade(col, -0.08));
+  }
+  drawTorii(x - 30, y + 330, 0.92);
+  /* the Great Lantern on its stone stand, before the hall */
+  const lx = x + 150, ly = y + 210;
+  isoBox(lx, ly, 56, 56, 92, "#cbb9a8", 26);
+  const [gx, gy] = iso(lx, ly, 196);
+  const s = cam.zoom;
+  const lit = greatLanternLit || nightF > 0.3;
+  if (lit) {
+    const glow = ctx.createRadialGradient(gx, gy, 4, gx, gy, 190 * s + 30);
+    glow.addColorStop(0, "rgba(255,205,120," + (greatLanternLit ? 0.75 : 0.45) + ")");
+    glow.addColorStop(1, "rgba(255,205,120,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(gx, gy, 190 * s + 30, 0, TAU); ctx.fill();
+  }
+  ctx.fillStyle = lit ? "#ffd98f" : "#f2e3c2";
+  ctx.beginPath(); ctx.ellipse(gx, gy, 52 * s + 4, 62 * s + 4, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = "rgba(190,120,80,0.65)"; ctx.lineWidth = Math.max(1.2, 2.4 * s);
+  for (const f of [-0.66, -0.33, 0, 0.33, 0.66]) {
+    ctx.beginPath();
+    ctx.ellipse(gx, gy, Math.max(2, 52 * s * Math.abs(f) + 1), 62 * s + 4, 0, 0, TAU);
+    ctx.stroke();
+  }
+  ctx.fillStyle = "#d97a68";
+  ctx.fillRect(gx - 20 * s, gy - 70 * s - 4, 40 * s, 12 * s + 2);
+  ctx.fillRect(gx - 20 * s, gy + 58 * s + 2, 40 * s, 12 * s + 2);
+}
+
+function drawWell() {
+  const x = 1900, y = 1650;
+  isoBox(x, y, 92, 92, 40, "#cbb9a8");
+  const [sx, sy] = iso(x, y, 40);
+  ctx.fillStyle = "#7fb2c9";
+  ctx.beginPath(); ctx.ellipse(sx, sy, 34 * cam.zoom, 17 * cam.zoom, 0, 0, TAU); ctx.fill();
+  /* little pitched cap on posts */
+  ctx.strokeStyle = "#8a6f57"; ctx.lineWidth = Math.max(2, 5 * cam.zoom); ctx.lineCap = "round";
+  for (const off of [-38, 38]) {
+    const [px, py] = iso(x + off, y, 40);
+    ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, py - 74 * cam.zoom); ctx.stroke();
+  }
+  const r0 = iso(x - 58, y, 148), r1 = iso(x + 58, y, 148);
+  const e0 = iso(x - 58, y + 48, 112), e1 = iso(x + 58, y + 48, 112);
+  poly(ctx, [e0, e1, r1, r0], "#d98a76");
+}
+
+function drawBridge() {
+  /* arched plank bridge across the river on the shrine road */
+  const { x, y, angle } = BRIDGE;
+  const dirX = Math.cos(angle), dirY = Math.sin(angle);
+  const perpX = -dirY, perpY = dirX;
+  const half = 175, width = 46;
+  const arcZ = t => Math.sin(t * Math.PI) * 44;
+  for (let i = 0; i < 14; i++) {
+    const t0 = i / 14, t1 = (i + 1) / 14;
+    const seg = t => {
+      const cx = x + dirX * (t - 0.5) * half * 2, cy = y + dirY * (t - 0.5) * half * 2;
+      return [iso(cx + perpX * width, cy + perpY * width, arcZ(t)),
+              iso(cx - perpX * width, cy - perpY * width, arcZ(t))];
+    };
+    const [a0, b0] = seg(t0), [a1, b1] = seg(t1);
+    poly(ctx, [a0, b0, b1, a1], i % 2 ? "#d9b98f" : "#e6caa2");
+  }
+  /* rails */
+  ctx.strokeStyle = "#a9805f"; ctx.lineWidth = Math.max(1.8, 4.5 * cam.zoom); ctx.lineCap = "round";
+  for (const side of [1, -1]) {
+    ctx.beginPath();
+    for (let i = 0; i <= 14; i++) {
+      const t = i / 14;
+      const cx = x + dirX * (t - 0.5) * half * 2 + perpX * width * side;
+      const cy = y + dirY * (t - 0.5) * half * 2 + perpY * width * side;
+      const [px, py] = iso(cx, cy, arcZ(t) + 40);
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    }
+    ctx.stroke();
+    for (let i = 0; i <= 6; i++) {
+      const t = i / 6;
+      const cx = x + dirX * (t - 0.5) * half * 2 + perpX * width * side;
+      const cy = y + dirY * (t - 0.5) * half * 2 + perpY * width * side;
+      const [px, py] = iso(cx, cy, arcZ(t));
+      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, py - 40 * cam.zoom); ctx.stroke();
+    }
+  }
+}
+
+function drawDock() {
+  /* Gull Harbor jetty reaching into the lake shallows */
+  const x0 = 2920, y0 = 2260, x1 = 3180, y1 = 2420;
+  for (let i = 0; i < 10; i++) {
+    const t0 = i / 10, t1 = (i + 1) / 10;
+    const seg = t => {
+      const cx = lerp(x0, x1, t), cy = lerp(y0, y1, t);
+      return [iso(cx - 34, cy + 34, 16), iso(cx + 34, cy - 34, 16)];
+    };
+    const [a0, b0] = seg(t0), [a1, b1] = seg(t1);
+    poly(ctx, [a0, b0, b1, a1], i % 2 ? "#c9a87e" : "#d9bc94");
+  }
+  ctx.fillStyle = "#a9805f";
+  for (const t of [0.08, 0.45, 0.85]) {
+    const [px, py] = iso(lerp(x0, x1, t) - 34, lerp(y0, y1, t) + 34, 16);
+    ctx.fillRect(px - 3 * cam.zoom, py, 6 * cam.zoom + 1, 30 * cam.zoom);
+  }
+}
+
+function drawMooredBoat(x, y, sailCol, bobPhase) {
+  const bob = Math.sin(timeNow * 1.1 + bobPhase) * 4;
+  const [sx, sy] = iso(x, y, bob);
+  const s = cam.zoom;
+  ctx.save(); ctx.globalAlpha = 0.35; ctx.fillStyle = "#5d8aa8";
+  ctx.beginPath(); ctx.ellipse(sx, sy + 12 * s, 74 * s, 20 * s, 0, 0, TAU); ctx.fill();
+  ctx.restore();
+  poly(ctx, [[sx - 72 * s, sy - 8 * s], [sx + 72 * s, sy - 8 * s],
+             [sx + 44 * s, sy + 20 * s], [sx - 44 * s, sy + 20 * s]], "#b98a68");
+  poly(ctx, [[sx - 72 * s, sy - 8 * s], [sx + 72 * s, sy - 8 * s],
+             [sx + 60 * s, sy + 2 * s], [sx - 60 * s, sy + 2 * s]], "#d9b98f");
+  ctx.strokeStyle = "#8a6f57"; ctx.lineWidth = Math.max(1.8, 4.5 * s); ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(sx, sy - 6 * s); ctx.lineTo(sx, sy - 128 * s); ctx.stroke();
+  poly(ctx, [[sx + 5 * s, sy - 124 * s], [sx + 5 * s, sy - 22 * s], [sx + 58 * s, sy - 22 * s]], sailCol);
+  poly(ctx, [[sx - 5 * s, sy - 112 * s], [sx - 5 * s, sy - 22 * s], [sx - 44 * s, sy - 22 * s]],
+       shade(sailCol, -0.12));
+}
+
+/* ---------------- 5. Entities & game state ---------------- */
+const player = {
+  x: 1900, y: 1830, vx: 0, vy: 0, face: 1, walkPhase: 0, moving: false,
+  target: null, inBoat: false,
+};
+const boat = { x: 3120, y: 2380, angle: 0.6, wake: [] };
+const flames = FLAME_SPOTS.map(([x, y], i) => ({ x, y, id: i, taken: false, phase: i * 1.7 }));
+const visited = new Set(["village"]);
+let flamesTaken = 0, banner = null, toast = null, dialogue = null, helpOpen = false;
+let dayTime = 9.4;                 // vale clock, hours 0..24
+const DAY_LENGTH = 18 * 60;        // one full day in real seconds
+
+const NPCS = [
+  { name: "Elder Marigold", home: [1830, 1520], col: "#b08bb0", hat: "#e9b872", x: 1830, y: 1520, tx: 1830, ty: 1520, wait: 0, phase: 0,
+    lines: ["Twelve flames, little keeper. The roads remember every one.",
+            "Follow the golden thread on your map — it never lies."] },
+  { name: "Fisher Tam", home: [2880, 2140], col: "#7fa8a0", hat: "#e08a76", x: 2880, y: 2140, tx: 2880, ty: 2140, wait: 0, phase: 2,
+    lines: ["Take my boat from the jetty — Mirror Lake keeps a flame of her own.",
+            "Press E by the boat to board. Mind the ducks, they own the lake."] },
+  { name: "Shrine Keeper Yuna", home: [3460, 900], col: "#e08a76", hat: "#fdf6ec", x: 3460, y: 900, tx: 3460, ty: 900, wait: 0, phase: 4,
+    lines: ["The Great Lantern sleeps until all twelve flames come home.",
+            "Lavender for luck, keeper. You will not need it."] },
+  { name: "Pip", home: [1060, 1180], col: "#e9b872", hat: "#7fa58c", x: 1060, y: 1180, tx: 1060, ty: 1180, wait: 0, phase: 1,
+    lines: ["The windmill sails count the wind. Today they counted to a hundred!",
+            "I saw a flame by the wheat. Or was it a very round sheep?"] },
+  { name: "Merchant Sable", home: [2030, 1700], col: "#8fa2ba", hat: "#4a4356", x: 2030, y: 1700, tx: 2030, ty: 1700, wait: 0, phase: 3,
+    lines: ["Lantern oil, festival ribbons, maps of places that move at night!",
+            "For you, keeper? Advice is free: visit Beacon Point at dusk."] },
+];
+const SHEEP = [];
+for (let i = 0; i < 9; i++) {
+  SHEEP.push({ x: rr(700, 1180), y: rr(1220, 1520), tx: 0, ty: 0, wait: rr(0, 4), phase: rr(0, TAU) });
+  SHEEP[i].tx = SHEEP[i].x; SHEEP[i].ty = SHEEP[i].y;
+}
+const DUCKS = [];
+for (let i = 0; i < 6; i++) DUCKS.push({ a: rr(0, TAU), r: rr(180, 460), speed: rr(0.02, 0.045), phase: rr(0, TAU) });
+
+/* ambient particles: petals by day, fireflies after dusk */
+const PARTICLES = [];
+for (let i = 0; i < 90; i++) {
+  PARTICLES.push({ x: rr(0, WORLD.w), y: rr(0, WORLD.h), z: rr(20, 190),
+                   phase: rr(0, TAU), drift: rr(6, 20) });
+}
+const BURSTS = [];   // collect / celebration sparkles
+function burst(x, y, z, col, count) {
+  for (let i = 0; i < (count || 22); i++) {
+    const a = Math.random() * TAU, sp = 40 + Math.random() * 130;
+    BURSTS.push({ x, y, z: z || 60, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+                  vz: 60 + Math.random() * 130, life: 0, max: 0.8 + Math.random() * 0.7, col });
+  }
+}
+
+/* tiny WebAudio chimes (created lazily on first user gesture) */
+let audioCtx = null;
+function chime(freq, dur, gain) {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = "sine"; o.frequency.value = freq;
+    g.gain.setValueAtTime(gain || 0.06, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + (dur || 0.5));
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + (dur || 0.5));
+  } catch (e) { /* audio is optional decoration */ }
+}
+
+/* A small cloaked figure with a hood, scarf and lantern staff. */
+function drawFigure(x, y, z, opts) {
+  const bob = opts.moving ? Math.abs(Math.sin(opts.phase)) * 7 : Math.sin(timeNow * 1.6 + opts.phase) * 1.6;
+  const [sx, sy] = iso(x, y, (z || 0) + bob);
+  const s = cam.zoom * (opts.scale || 1);
+  softShadow(ctx, sx + 6 * s, iso(x, y, z || 0)[1] + 3 * s, 24 * s, 10 * s, 0.2);
+  /* swinging feet */
+  if (opts.moving) {
+    ctx.fillStyle = "#6b5a76";
+    for (const side of [-1, 1]) {
+      const swing = Math.sin(opts.phase + (side > 0 ? Math.PI : 0)) * 13 * s;
+      ctx.beginPath();
+      ctx.ellipse(sx + side * 9 * s + swing * 0.4, sy + 2 * s - Math.max(0, swing) * 0.22,
+                  8 * s + 1, 5 * s + 1, 0, 0, TAU);
+      ctx.fill();
+    }
+  }
+  /* robe: a soft trapezoid with a shaded fold */
+  poly(ctx, [[sx - 21 * s, sy], [sx + 21 * s, sy], [sx + 13 * s, sy - 56 * s], [sx - 13 * s, sy - 56 * s]], opts.col);
+  poly(ctx, [[sx, sy], [sx + 21 * s, sy], [sx + 13 * s, sy - 56 * s], [sx, sy - 56 * s]], shade(opts.col, -0.14));
+  /* sash */
+  ctx.fillStyle = opts.sash || PAL.gold;
+  ctx.fillRect(sx - 16 * s, sy - 34 * s, 32 * s, 7 * s + 1);
+  /* head + hood / hat */
+  ctx.fillStyle = "#f6d9c0";
+  ctx.beginPath(); ctx.arc(sx, sy - 70 * s, 15 * s + 1, 0, TAU); ctx.fill();
+  ctx.fillStyle = opts.hat;
+  ctx.beginPath();
+  ctx.moveTo(sx - 19 * s, sy - 76 * s);
+  ctx.quadraticCurveTo(sx, sy - 108 * s, sx + 19 * s, sy - 76 * s);
+  ctx.quadraticCurveTo(sx, sy - 66 * s, sx - 19 * s, sy - 76 * s);
+  ctx.fill();
+  /* face: two dot eyes and a blush, turned by facing */
+  const fx = (opts.face || 1) * 4 * s;
+  ctx.fillStyle = PAL.ink;
+  for (const side of [-1, 1]) {
+    ctx.beginPath(); ctx.arc(sx + fx + side * 6 * s, sy - 69 * s, Math.max(1.2, 2.1 * s), 0, TAU); ctx.fill();
+  }
+  ctx.fillStyle = "rgba(229,169,160,0.75)";
+  for (const side of [-1, 1]) {
+    ctx.beginPath(); ctx.ellipse(sx + fx + side * 11 * s, sy - 63 * s, 4.4 * s + 1, 2.8 * s + 1, 0, 0, TAU); ctx.fill();
+  }
+  /* lantern staff for the keeper */
+  if (opts.staff) {
+    const handX = sx + (opts.face || 1) * 24 * s, handY = sy - 44 * s;
+    ctx.strokeStyle = "#8a6f57"; ctx.lineWidth = Math.max(1.8, 4 * s); ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(handX, sy + 2 * s); ctx.lineTo(handX, handY - 44 * s); ctx.stroke();
+    const lx = handX + (opts.face || 1) * 10 * s, ly = handY - 34 * s + Math.sin(timeNow * 2.2) * 2.4 * s;
+    if (nightF > 0.05) {
+      const glow = ctx.createRadialGradient(lx, ly, 2, lx, ly, 86 * s + 16);
+      glow.addColorStop(0, "rgba(255,200,115," + 0.6 * nightF + ")");
+      glow.addColorStop(1, "rgba(255,200,115,0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath(); ctx.arc(lx, ly, 86 * s + 16, 0, TAU); ctx.fill();
+    }
+    ctx.fillStyle = "#ffd98f";
+    ctx.beginPath(); ctx.ellipse(lx, ly, 11 * s + 2, 14 * s + 2, 0, 0, TAU); ctx.fill();
+    ctx.strokeStyle = "rgba(190,120,80,0.7)"; ctx.lineWidth = Math.max(1, 1.6 * s);
+    ctx.beginPath(); ctx.ellipse(lx, ly, 5 * s + 1, 14 * s + 2, 0, 0, TAU); ctx.stroke();
+  }
+}
+
+function drawFlame(fl) {
+  const bobZ = 74 + Math.sin(timeNow * 1.8 + fl.phase) * 12;
+  const [sx, sy] = iso(fl.x, fl.y, bobZ);
+  const s = cam.zoom;
+  /* golden thread of light to the ground + ground ring */
+  const [gx, gy] = iso(fl.x, fl.y, 0);
+  ctx.strokeStyle = "rgba(233,184,114,0.55)"; ctx.lineWidth = Math.max(1.2, 2.6 * s);
+  ctx.setLineDash([5, 7]);
+  ctx.beginPath(); ctx.moveTo(gx, gy); ctx.lineTo(sx, sy + 16 * s); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.strokeStyle = "rgba(233,184,114,0.8)"; ctx.lineWidth = Math.max(1.4, 3 * s);
+  ctx.beginPath();
+  ctx.ellipse(gx, gy, (34 + Math.sin(timeNow * 2.4 + fl.phase) * 5) * s, 15 * s, 0, 0, TAU);
+  ctx.stroke();
+  const glow = ctx.createRadialGradient(sx, sy, 2, sx, sy, 74 * s + 14);
+  glow.addColorStop(0, "rgba(255,205,120,0.75)");
+  glow.addColorStop(1, "rgba(255,205,120,0)");
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(sx, sy, 74 * s + 14, 0, TAU); ctx.fill();
+  /* teardrop flame, two nested tongues */
+  const flick = Math.sin(timeNow * 6 + fl.phase) * 3 * s;
+  ctx.fillStyle = "#e8a24d";
+  ctx.beginPath();
+  ctx.moveTo(sx, sy - 40 * s - 4);
+  ctx.quadraticCurveTo(sx + 19 * s + flick, sy - 6 * s, sx + 13 * s, sy + 14 * s);
+  ctx.quadraticCurveTo(sx, sy + 24 * s, sx - 13 * s, sy + 14 * s);
+  ctx.quadraticCurveTo(sx - 19 * s + flick, sy - 6 * s, sx, sy - 40 * s - 4);
+  ctx.fill();
+  ctx.fillStyle = "#ffe3a8";
+  ctx.beginPath();
+  ctx.moveTo(sx, sy - 18 * s);
+  ctx.quadraticCurveTo(sx + 10 * s, sy + 2 * s, sx + 6 * s, sy + 13 * s);
+  ctx.quadraticCurveTo(sx, sy + 19 * s, sx - 6 * s, sy + 13 * s);
+  ctx.quadraticCurveTo(sx - 10 * s, sy + 2 * s, sx, sy - 18 * s);
+  ctx.fill();
+}
+
+function drawSheep(sh) {
+  const [sx, sy] = iso(sh.x, sh.y, 0);
+  const s = cam.zoom * 0.82;
+  softShadow(ctx, sx + 6 * s, sy + 3 * s, 30 * s, 12 * s, 0.15);
+  ctx.strokeStyle = "#8a7a8c"; ctx.lineWidth = Math.max(1.6, 4 * s); ctx.lineCap = "round";
+  for (const off of [-16, 14]) {
+    ctx.beginPath(); ctx.moveTo(sx + off * s, sy - 16 * s); ctx.lineTo(sx + off * s, sy); ctx.stroke();
+  }
+  ctx.fillStyle = "#fdf6ec";
+  for (const [ox, oy, r] of [[-20, -30, 19], [0, -40, 24], [20, -30, 19], [0, -24, 22]]) {
+    ctx.beginPath(); ctx.arc(sx + ox * s, sy + oy * s, r * s + 1, 0, TAU); ctx.fill();
+  }
+  ctx.fillStyle = "#6b5a76";
+  ctx.beginPath(); ctx.ellipse(sx + 38 * s, sy - 34 * s, 11 * s + 1, 9 * s + 1, 0.3, 0, TAU); ctx.fill();
+}
+
+function drawDuck(x, y, phase) {
+  const bob = Math.sin(timeNow * 2 + phase) * 2.4;
+  const [sx, sy] = iso(x, y, bob);
+  const s = cam.zoom;
+  ctx.strokeStyle = "rgba(253,246,236,0.65)"; ctx.lineWidth = Math.max(1, 2 * s);
+  ctx.beginPath(); ctx.ellipse(sx, sy + 6 * s, 30 * s, 10 * s, 0, 0.15, Math.PI - 0.15); ctx.stroke();
+  ctx.fillStyle = "#fdf6ec";
+  ctx.beginPath(); ctx.ellipse(sx, sy, 21 * s + 1, 13 * s + 1, -0.15, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(sx + 17 * s, sy - 13 * s, 9 * s + 1, 0, TAU); ctx.fill();
+  ctx.fillStyle = "#e8a24d";
+  poly(ctx, [[sx + 24 * s, sy - 14 * s], [sx + 36 * s, sy - 10 * s], [sx + 24 * s, sy - 7 * s]], null);
+  ctx.fill();
+}
+
+/* ---------------- 6. Input ---------------- */
+const keys = {};
+let drag = null, dragMoved = 0;
+window.addEventListener("keydown", e => {
+  keys[e.key.toLowerCase()] = true;
+  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(e.key.toLowerCase())) e.preventDefault();
+  if (e.key.toLowerCase() === "e") interact();
+  if (e.key.toLowerCase() === "t") { dayTime = (dayTime + 2) % 24; }
+  if (e.key.toLowerCase() === "h") helpOpen = !helpOpen;
+  if (e.key === " ") { cam.panX = 0; cam.panY = 0; }
+});
+window.addEventListener("keyup", e => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener("pointerdown", e => {
+  drag = { x: e.clientX, y: e.clientY, panX: cam.panX, panY: cam.panY };
+  dragMoved = 0;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  dragMoved = Math.max(dragMoved, Math.hypot(dx, dy));
+  if (dragMoved > 6) { cam.panX = drag.panX + dx; cam.panY = drag.panY + dy; }
+});
+canvas.addEventListener("pointerup", e => {
+  if (drag && dragMoved <= 6) {
+    /* a click, not a drag: walk to that spot */
+    const [wx, wy] = unIso(e.clientX, e.clientY);
+    player.target = { x: clamp(wx, 60, WORLD.w - 60), y: clamp(wy, 60, WORLD.h - 60) };
+    burst(player.target.x, player.target.y, 14, "#e9b872", 8);
+  }
+  drag = null;
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  cam.zoom = clamp(cam.zoom * (e.deltaY < 0 ? 1.09 : 0.92), 0.3, 1.15);
+}, { passive: false });
+
+/* ---------------- 7. Simulation update ---------------- */
+function isWater(x, y) {
+  if (dist2(x, y, BRIDGE.x, BRIDGE.y) < BRIDGE.r * BRIDGE.r) return false;
+  return distToPath(x, y, RIVER) < 58 || inLake(x, y, -6);
+}
+function blocked(x, y) {
+  if (x < 55 || y < 55 || x > WORLD.w - 55 || y > WORLD.h - 55) return true;
+  if (!player.inBoat && isWater(x, y)) return true;
+  if (player.inBoat && !isWater(x, y) && distToPath(x, y, RIVER) > 130 && !inLake(x, y, 90)) return true;
+  for (const hs of HOUSES) {
+    if (Math.abs(x - hs.x) < hs.w / 2 + 16 && Math.abs(y - hs.y) < hs.d / 2 + 16) return true;
+  }
+  for (const pk of PEAKS) if (dist2(x, y, pk.x, pk.y) < (pk.r * 0.52) ** 2) return true;
+  if (dist2(x, y, 980, 1080) < 105 * 105) return true;    // windmill
+  if (dist2(x, y, 3980, 1980) < 95 * 95) return true;     // lighthouse
+  if (dist2(x, y, 3560, 730) < 150 * 150) return true;    // shrine hall
+  if (dist2(x, y, 1900, 1650) < 62 * 62) return true;     // well
+  return false;
+}
+function tryMove(nx, ny) {
+  if (!blocked(nx, ny)) { player.x = nx; player.y = ny; return; }
+  if (!blocked(nx, player.y)) { player.x = nx; return; }
+  if (!blocked(player.x, ny)) { player.y = ny; }
+}
+function nearestFlame() {
+  let best = null, bd = Infinity;
+  for (const fl of flames) {
+    if (fl.taken) continue;
+    const d = dist2(player.x, player.y, fl.x, fl.y);
+    if (d < bd) { bd = d; best = fl; }
+  }
+  return best;
+}
+function showToast(text, sub) { toast = { text, sub: sub || "", until: timeNow + 4.2 }; }
+
+function interact() {
+  /* light the Great Lantern */
+  if (dist2(player.x, player.y, 3710, 970) < 190 * 190) {
+    if (flamesTaken >= 12 && !greatLanternLit) {
+      greatLanternLit = true;
+      burst(3710, 970, 200, "#ffd98f", 90);
+      burst(3710, 970, 260, "#e5a9a0", 60);
+      chime(660, 1.2, 0.09); setTimeout(() => chime(880, 1.4, 0.08), 180);
+      setTimeout(() => chime(1320, 1.8, 0.07), 380);
+      showToast("The Great Lantern is lit!", "The festival may begin. You did it, keeper.");
+      return;
+    }
+    if (!greatLanternLit) {
+      showToast("The Great Lantern sleeps…",
+                "It needs all twelve flames. You carry " + flamesTaken + " of 12.");
+      return;
+    }
+  }
+  /* board / leave the boat */
+  if (!player.inBoat && dist2(player.x, player.y, boat.x, boat.y) < 210 * 210) {
+    player.inBoat = true; player.target = null;
+    showToast("You board the little boat", "WASD to sail · E near shore to step off");
+    chime(440, 0.5, 0.05);
+    return;
+  }
+  if (player.inBoat) {
+    /* step off toward the nearest dry bank */
+    for (const [ox, oy] of [[0, -190], [0, 190], [-190, 0], [190, 0], [-140, -140], [140, 140], [-140, 140], [140, -140]]) {
+      const nx = player.x + ox, ny = player.y + oy;
+      player.inBoat = false;
+      if (!blocked(nx, ny)) {
+        player.x = nx; player.y = ny;
+        showToast("You step ashore", "");
+        return;
+      }
+      player.inBoat = true;
+    }
+    showToast("Too deep to step off here", "Sail closer to the shore");
+    return;
+  }
+  /* talk to a villager */
+  for (const npc of NPCS) {
+    if (dist2(player.x, player.y, npc.x, npc.y) < 150 * 150) {
+      dialogue = { npc, line: Math.floor(Math.random() * npc.lines.length), until: timeNow + 6 };
+      npc.face = player.x >= npc.x ? 1 : -1;
+      chime(560, 0.35, 0.04);
+      return;
+    }
+  }
+}
+
+function update(dt) {
+  timeNow += dt;
+  dayTime = (dayTime + dt * 24 / DAY_LENGTH) % 24;
+  /* darkness factor from the clock: full night 21:00–05:00 */
+  const sun = Math.sin((dayTime - 6) / 12 * Math.PI);       // -1..1
+  nightF = clamp(0.62 - sun * 0.85, 0, 1);
+
+  /* movement: WASD mapped to screen directions through the iso axes */
+  let mx = 0, my = 0;
+  if (keys.w || keys.arrowup)    { mx -= 1; my -= 1; }
+  if (keys.s || keys.arrowdown)  { mx += 1; my += 1; }
+  if (keys.a || keys.arrowleft)  { mx -= 1; my += 1; }
+  if (keys.d || keys.arrowright) { mx += 1; my -= 1; }
+  const running = keys.shift;
+  let speed = player.inBoat ? 300 : running ? 430 : 265;
+  if (mx || my) {
+    player.target = null;
+    const len = Math.hypot(mx, my);
+    mx /= len; my /= len;
+  } else if (player.target) {
+    const dx = player.target.x - player.x, dy = player.target.y - player.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 16) player.target = null;
+    else { mx = dx / d; my = dy / d; }
+  }
+  player.moving = !!(mx || my);
+  if (player.moving) {
+    const beforeX = player.x, beforeY = player.y;
+    tryMove(player.x + mx * speed * dt, player.y + my * speed * dt);
+    const moved = Math.hypot(player.x - beforeX, player.y - beforeY);
+    player.walkPhase += dt * (running ? 13 : 9.5);
+    if (moved < speed * dt * 0.15 && player.target) player.target = null; // stuck: give up
+    const screenDX = (mx - my);
+    if (Math.abs(screenDX) > 0.2) player.face = screenDX > 0 ? 1 : -1;
+    if (player.inBoat) {
+      boat.x = player.x; boat.y = player.y;
+      boat.angle = Math.atan2(my, mx);
+      if (Math.random() < 0.5) boat.wake.push({ x: player.x, y: player.y, life: 0 });
+    }
+  }
+  if (player.inBoat) { boat.x = player.x; boat.y = player.y; }
+  boat.wake = boat.wake.filter(w => (w.life += dt) < 1.6);
+
+  /* camera glides after the keeper */
+  cam.x = lerp(cam.x, player.x, 1 - Math.pow(0.0015, dt));
+  cam.y = lerp(cam.y, player.y, 1 - Math.pow(0.0015, dt));
+
+  /* collect flames */
+  for (const fl of flames) {
+    if (!fl.taken && dist2(player.x, player.y, fl.x, fl.y) < 78 * 78) {
+      fl.taken = true; flamesTaken++;
+      burst(fl.x, fl.y, 90, "#ffd98f", 30);
+      chime(740 + flamesTaken * 36, 0.7, 0.07);
+      showToast("Festival flame gathered — " + flamesTaken + " of 12",
+                flamesTaken >= 12 ? "Carry them to the Lantern Shrine and press E"
+                                  : "The golden thread points to the next flame");
+    }
+  }
+  /* discover landmarks */
+  for (const lm of LANDMARKS) {
+    if (!visited.has(lm.id) && dist2(player.x, player.y, lm.x, lm.y) < lm.r * lm.r) {
+      visited.add(lm.id);
+      banner = { name: lm.name, until: timeNow + 3.6 };
+      chime(523, 0.8, 0.05); setTimeout(() => chime(784, 0.9, 0.045), 160);
+    }
+  }
+  /* villagers wander near home */
+  for (const npc of NPCS) {
+    npc.wait -= dt;
+    const dx = npc.tx - npc.x, dy = npc.ty - npc.y, d = Math.hypot(dx, dy);
+    npc.moving = d > 8;
+    if (npc.moving) {
+      npc.x += dx / d * 62 * dt; npc.y += dy / d * 62 * dt;
+      npc.phase += dt * 7;
+      npc.face = (dx - dy) > 0 ? 1 : -1;
+    } else if (npc.wait <= 0) {
+      npc.tx = npc.home[0] + (Math.random() - 0.5) * 340;
+      npc.ty = npc.home[1] + (Math.random() - 0.5) * 260;
+      npc.wait = 2 + Math.random() * 4;
+    }
+  }
+  for (const sh of SHEEP) {
+    sh.wait -= dt;
+    const dx = sh.tx - sh.x, dy = sh.ty - sh.y, d = Math.hypot(dx, dy);
+    if (d > 8) { sh.x += dx / d * 34 * dt; sh.y += dy / d * 34 * dt; }
+    else if (sh.wait <= 0) {
+      sh.tx = clamp(sh.x + (Math.random() - 0.5) * 300, 620, 1300);
+      sh.ty = clamp(sh.y + (Math.random() - 0.5) * 240, 1140, 1620);
+      sh.wait = 2 + Math.random() * 5;
+    }
+  }
+  for (const dk of DUCKS) dk.a += dk.speed * dt;
+  for (const p of PARTICLES) {
+    p.x += Math.sin(timeNow * 0.4 + p.phase) * p.drift * dt;
+    p.y += Math.cos(timeNow * 0.3 + p.phase) * p.drift * 0.6 * dt;
+    if (p.x < 0) p.x += WORLD.w; if (p.x > WORLD.w) p.x -= WORLD.w;
+    if (p.y < 0) p.y += WORLD.h; if (p.y > WORLD.h) p.y -= WORLD.h;
+  }
+  for (const b of BURSTS) {
+    b.life += dt; b.x += b.vx * dt; b.y += b.vy * dt;
+    b.z += b.vz * dt; b.vz -= 190 * dt;
+  }
+  for (let i = BURSTS.length - 1; i >= 0; i--) if (BURSTS[i].life > BURSTS[i].max) BURSTS.splice(i, 1);
+  if (dialogue && timeNow > dialogue.until) dialogue = null;
+}
+
+/* ---------------- 8. Rendering ---------------- */
+function skyColors() {
+  /* gradient stops blended by time of day */
+  const stops = [
+    [0,   "#2e3350", "#4a4468", "#7a6a8c"],   // midnight
+    [5.5, "#4a4468", "#8a7595", "#d9a08c"],   // first light
+    [8,   "#a8cfe0", "#cfe4e2", "#f7e3c2"],   // morning
+    [13,  "#9fc9dd", "#c4e2dd", "#f2e8cc"],   // midday
+    [17.5,"#a8bfd8", "#e8c9b8", "#f7cf9e"],   // golden hour
+    [19.5,"#5d5a82", "#b98a96", "#e8a184"],   // dusk
+    [21.5,"#2e3350", "#4a4468", "#7a6a8c"],   // night
+    [24,  "#2e3350", "#4a4468", "#7a6a8c"],
+  ];
+  let i = 0;
+  while (i < stops.length - 2 && dayTime > stops[i + 1][0]) i++;
+  const a = stops[i], b = stops[i + 1];
+  const t = clamp((dayTime - a[0]) / (b[0] - a[0]), 0, 1);
+  return [mix(a[1], b[1], t), mix(a[2], b[2], t), mix(a[3], b[3], t)];
+}
+const STARS = [];
+for (let i = 0; i < 170; i++) STARS.push({ x: rng(), y: rng() * 0.62, r: rr(0.7, 2.1), phase: rr(0, TAU) });
+const CLOUDS = [];
+for (let i = 0; i < 9; i++) CLOUDS.push({ x: rng(), y: rr(0.04, 0.3), s: rr(0.6, 1.5), speed: rr(0.004, 0.011) });
+/* distant floating islets for the dreamlike horizon */
+const ISLETS = [
+  { x: 0.08, y: 0.3, s: 1.1, drift: 0 }, { x: 0.88, y: 0.24, s: 1.4, drift: 2 },
+  { x: 0.72, y: 0.44, s: 0.7, drift: 4 }, { x: 0.2, y: 0.52, s: 0.6, drift: 1 },
+  { x: 0.95, y: 0.58, s: 0.8, drift: 3 },
+];
+function drawSky() {
+  const [top, mid, low] = skyColors();
+  const grad = ctx.createLinearGradient(0, 0, 0, viewH);
+  grad.addColorStop(0, top); grad.addColorStop(0.55, mid); grad.addColorStop(1, low);
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, viewW, viewH);
+  /* sun / moon disc travelling its arc */
+  const sunA = (dayTime - 6) / 12 * Math.PI;
+  if (sunA > -0.15 && sunA < Math.PI + 0.15) {
+    const sx = viewW * (0.12 + 0.76 * (dayTime - 6) / 12);
+    const sy = viewH * 0.42 - Math.sin(clamp(sunA, 0, Math.PI)) * viewH * 0.3;
+    const glow = ctx.createRadialGradient(sx, sy, 4, sx, sy, 150);
+    glow.addColorStop(0, "rgba(255,230,180,0.85)");
+    glow.addColorStop(1, "rgba(255,230,180,0)");
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(sx, sy, 150, 0, TAU); ctx.fill();
+    ctx.fillStyle = "#fff3d6";
+    ctx.beginPath(); ctx.arc(sx, sy, 30, 0, TAU); ctx.fill();
+  }
+  if (nightF > 0.25) {
+    ctx.fillStyle = "#fdf6ec";
+    for (const st of STARS) {
+      ctx.globalAlpha = nightF * (0.45 + 0.55 * Math.abs(Math.sin(timeNow * 0.8 + st.phase)));
+      ctx.beginPath(); ctx.arc(st.x * viewW, st.y * viewH, st.r, 0, TAU); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    /* crescent moon */
+    const mx = viewW * 0.84, my = viewH * 0.14;
+    ctx.fillStyle = "#fdf6ec";
+    ctx.beginPath(); ctx.arc(mx, my, 24, 0, TAU); ctx.fill();
+    ctx.fillStyle = top;
+    ctx.beginPath(); ctx.arc(mx + 11, my - 6, 20, 0, TAU); ctx.fill();
+  }
+  /* drifting geometric clouds */
+  ctx.fillStyle = nightF > 0.5 ? "rgba(120,112,150,0.5)" : "rgba(253,246,236,0.82)";
+  for (const cl of CLOUDS) {
+    const cx = ((cl.x + timeNow * cl.speed) % 1.25 - 0.12) * viewW;
+    const cy = cl.y * viewH, s = cl.s;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, 74 * s, 21 * s, 0, 0, TAU);
+    ctx.ellipse(cx - 44 * s, cy + 7 * s, 46 * s, 16 * s, 0, 0, TAU);
+    ctx.ellipse(cx + 48 * s, cy + 6 * s, 52 * s, 17 * s, 0, 0, TAU);
+    ctx.fill();
+  }
+  /* floating islets with tiny trees, parallax against the camera */
+  for (const isl of ISLETS) {
+    const bobY = Math.sin(timeNow * 0.24 + isl.drift) * 7;
+    const sx = isl.x * viewW - cam.panX * 0.12 - (cam.x - 2200) * 0.012;
+    const sy = isl.y * viewH + bobY - (cam.y - 1550) * 0.008;
+    const s = isl.s;
+    poly(ctx, [[sx - 66 * s, sy], [sx, sy + 26 * s], [sx + 66 * s, sy], [sx, sy - 26 * s]],
+         nightF > 0.5 ? "#6a7a72" : "#bcd8b8");
+    poly(ctx, [[sx - 66 * s, sy], [sx, sy + 26 * s], [sx, sy + 74 * s]], "#b78f76");
+    poly(ctx, [[sx, sy + 26 * s], [sx + 66 * s, sy], [sx, sy + 74 * s]], "#a87f68");
+    ctx.fillStyle = nightF > 0.5 ? "#54705f" : PAL.pine;
+    poly(ctx, [[sx - 13 * s, sy - 14 * s], [sx + 13 * s, sy - 14 * s], [sx, sy - 52 * s]], null);
+    ctx.fill();
+    poly(ctx, [[sx + 16 * s, sy - 8 * s], [sx + 34 * s, sy - 8 * s], [sx + 25 * s, sy - 34 * s]], null);
+    ctx.fill();
+  }
+}
+
+function drawWorld() {
+  /* terrain blit: terrain-space origin maps from world (0,0) */
+  const [ox, oy] = iso(0, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(terrain,
+    ox - T_OX * cam.zoom, oy - T_OY * cam.zoom,
+    terrain.width * cam.zoom, terrain.height * cam.zoom);
+
+  /* golden route thread to the nearest flame */
+  const target = nearestFlame();
+  if (target) {
+    const [ax, ay] = iso(player.x, player.y, 6);
+    const [bx, by] = iso(target.x, target.y, 6);
+    ctx.strokeStyle = "rgba(217,164,65,0.85)";
+    ctx.lineWidth = Math.max(2, 4 * cam.zoom);
+    ctx.setLineDash([12, 11]);
+    ctx.lineDashOffset = -timeNow * 42;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.quadraticCurveTo((ax + bx) / 2, (ay + by) / 2 - 26 * cam.zoom, bx, by);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  /* boat wake */
+  for (const w of boat.wake) {
+    const [wx, wy] = iso(w.x, w.y, 2);
+    ctx.strokeStyle = "rgba(253,246,236," + 0.5 * (1 - w.life / 1.6) + ")";
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.ellipse(wx, wy, (26 + w.life * 46) * cam.zoom, (11 + w.life * 19) * cam.zoom, 0, 0, TAU);
+    ctx.stroke();
+  }
+  /* click-to-walk marker */
+  if (player.target) {
+    const [tx, ty] = iso(player.target.x, player.target.y, 4);
+    ctx.strokeStyle = "rgba(233,184,114,0.95)"; ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(tx, ty, 22 * cam.zoom + 5, 10 * cam.zoom + 3, 0, 0, TAU);
+    ctx.stroke();
+  }
+
+  /* depth-sorted painter list: everything stands on the iso ground */
+  const drawables = [];
+  const add = (x, y, fn) => drawables.push({ depth: x + y, x, y, fn });
+  for (const pk of PEAKS) add(pk.x, pk.y, () => drawPeak(pk));
+  for (const hs of HOUSES) add(hs.x, hs.y, () => drawHouse(hs));
+  for (const tr of TREES) add(tr.x, tr.y, () => drawTree(tr));
+  for (const rk of ROCKS) add(rk.x, rk.y, () => drawRock(rk));
+  for (const lm of LAMPS) add(lm.x, lm.y, () => drawLamp(lm));
+  for (const sg of SIGNS) add(sg.x, sg.y, () => drawSign(sg));
+  for (const st of STALLS) add(st.x, st.y, () => drawStall(st));
+  add(980, 1080, drawWindmill);
+  add(3980, 1980, drawLighthouse);
+  add(3560, 760, drawShrine);
+  add(1900, 1650, drawWell);
+  add(BRIDGE.x, BRIDGE.y, drawBridge);
+  add(3050, 2340, drawDock);
+  add(3260, 2560, () => drawMooredBoat(3260, 2560, "#f2c4b8", 1.3));
+  add(3760, 2260, () => drawMooredBoat(3760, 2260, "#b9d6e2", 3.9));
+  for (const fl of flames) if (!fl.taken) add(fl.x, fl.y, () => drawFlame(fl));
+  for (const sh of SHEEP) add(sh.x, sh.y, () => drawSheep(sh));
+  for (const dk of DUCKS) {
+    const dx = LAKE.x + Math.cos(dk.a) * dk.r, dy = LAKE.y + Math.sin(dk.a) * dk.r * 0.58;
+    add(dx, dy, () => drawDuck(dx, dy, dk.phase));
+  }
+  for (const npc of NPCS) {
+    add(npc.x, npc.y, () => drawFigure(npc.x, npc.y, 0, {
+      col: npc.col, hat: npc.hat, face: npc.face || 1,
+      moving: npc.moving, phase: npc.phase, scale: 1.04,
+    }));
+  }
+  if (!player.inBoat) {
+    add(boat.x, boat.y, () => drawMooredBoat(boat.x, boat.y, "#fdf6ec", 0.4));
+  } else {
+    add(player.x, player.y, () => {
+      drawMooredBoat(player.x, player.y, "#fdf6ec", 0.4);
+      drawFigure(player.x, player.y, 26, {
+        col: "#5d8577", hat: "#f7ead2", sash: PAL.coral, face: player.face,
+        moving: false, phase: player.walkPhase, staff: true, scale: 1.18,
+      });
+    });
+  }
+  if (!player.inBoat) {
+    add(player.x, player.y, () => drawFigure(player.x, player.y, 0, {
+      col: "#5d8577", hat: "#f7ead2", sash: PAL.coral, face: player.face,
+      moving: player.moving, phase: player.walkPhase, staff: true, scale: 1.18,
+    }));
+  }
+  drawables.sort((a, b) => a.depth - b.depth);
+  for (const d of drawables) {
+    const [sx, sy] = iso(d.x, d.y, 0);
+    if (sx < -460 || sx > viewW + 460 || sy < -560 || sy > viewH + 320) continue;
+    d.fn();
+  }
+
+  /* ambient particles: petals in daylight, fireflies after dusk */
+  for (const p of PARTICLES) {
+    const [px, py] = iso(p.x, p.y, p.z + Math.sin(timeNow * 0.9 + p.phase) * 16);
+    if (px < -30 || px > viewW + 30 || py < -30 || py > viewH + 30) continue;
+    if (nightF > 0.35) {
+      const tw = 0.35 + 0.65 * Math.abs(Math.sin(timeNow * 1.7 + p.phase));
+      ctx.fillStyle = "rgba(255,222,150," + 0.85 * tw * nightF + ")";
+      ctx.beginPath(); ctx.arc(px, py, 2.6, 0, TAU); ctx.fill();
+      ctx.fillStyle = "rgba(255,222,150," + 0.18 * tw * nightF + ")";
+      ctx.beginPath(); ctx.arc(px, py, 8, 0, TAU); ctx.fill();
+    } else {
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(timeNow * 0.7 + p.phase);
+      ctx.fillStyle = "rgba(242,196,206,0.8)";
+      ctx.beginPath(); ctx.ellipse(0, 0, 5.5, 3, 0, 0, TAU); ctx.fill();
+      ctx.restore();
+    }
+  }
+  /* sparkle bursts */
+  for (const b of BURSTS) {
+    const [px, py] = iso(b.x, b.y, b.z);
+    ctx.globalAlpha = 1 - b.life / b.max;
+    ctx.fillStyle = b.col;
+    ctx.beginPath(); ctx.arc(px, py, 3.4, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  /* colour grade: dusk warmth, then nightfall, then a soft vignette */
+  const duskF = clamp(1 - Math.abs(dayTime - 18.6) / 1.7, 0, 1);
+  if (duskF > 0) { ctx.fillStyle = "rgba(240,150,105," + 0.14 * duskF + ")"; ctx.fillRect(0, 0, viewW, viewH); }
+  if (nightF > 0) { ctx.fillStyle = "rgba(38,42,80," + 0.37 * nightF + ")"; ctx.fillRect(0, 0, viewW, viewH); }
+  const vig = ctx.createRadialGradient(viewW / 2, viewH / 2, Math.min(viewW, viewH) * 0.42,
+                                       viewW / 2, viewH / 2, Math.max(viewW, viewH) * 0.78);
+  vig.addColorStop(0, "rgba(74,67,86,0)");
+  vig.addColorStop(1, "rgba(74,67,86,0.20)");
+  ctx.fillStyle = vig; ctx.fillRect(0, 0, viewW, viewH);
+}
+
+/* ---------------- HUD: glass panels, minimap, quests ---------------- */
+function glassPanel(x, y, w, h, r) {
+  ctx.save();
+  ctx.shadowColor = "rgba(74,67,86,0.25)";
+  ctx.shadowBlur = 18; ctx.shadowOffsetY = 5;
+  roundedRect(ctx, x, y, w, h, r || 18);
+  ctx.fillStyle = nightF > 0.68 ? "rgba(43,45,72,0.72)" : "rgba(253,246,236,0.82)";
+  ctx.fill();
+  ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+  ctx.strokeStyle = nightF > 0.68 ? "rgba(253,246,236,0.35)" : "rgba(160,130,110,0.4)";
+  ctx.lineWidth = 1.2;
+  roundedRect(ctx, x, y, w, h, r || 18);
+  ctx.stroke();
+  ctx.restore();
+}
+const inkCol = () => nightF > 0.68 ? "#fdf6ec" : PAL.ink;
+const softCol = () => nightF > 0.68 ? "rgba(253,246,236,0.72)" : "rgba(74,67,86,0.72)";
+
+function drawMinimap(x, y, w, h) {
+  glassPanel(x, y, w, h, 18);
+  ctx.fillStyle = inkCol();
+  ctx.font = "700 13px Georgia, serif";
+  ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  ctx.fillText("✦  VALE MAP", x + 16, y + 20);
+  ctx.textAlign = "right";
+  ctx.fillText("N ↑", x + w - 14, y + 20);
+  const mx = x + 14, my = y + 36, mw = w - 28, mh = h - 50;
+  const px = wx => mx + wx / WORLD.w * mw;
+  const py = wy => my + wy / WORLD.h * mh;
+  /* land wash */
+  roundedRect(ctx, mx, my, mw, mh, 12);
+  ctx.fillStyle = nightF > 0.5 ? "#3d4a5c" : "#cfe3b4";
+  ctx.fill();
+  ctx.save();
+  roundedRect(ctx, mx, my, mw, mh, 12); ctx.clip();
+  ctx.fillStyle = nightF > 0.5 ? "#46586a" : "#bcd9ac";
+  ctx.beginPath(); ctx.ellipse(px(3450), py(620), mw * 0.2, mh * 0.2, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = nightF > 0.5 ? "#5a6076" : "#d8dcc8";
+  ctx.beginPath(); ctx.ellipse(px(650), py(420), mw * 0.2, mh * 0.2, 0, 0, TAU); ctx.fill();
+  /* lake + river */
+  ctx.fillStyle = PAL.water;
+  ctx.beginPath();
+  ctx.ellipse(px(LAKE.x), py(LAKE.y), LAKE.rx / WORLD.w * mw, LAKE.ry / WORLD.h * mh, LAKE.rot, 0, TAU);
+  ctx.fill();
+  ctx.strokeStyle = PAL.water; ctx.lineWidth = 4; ctx.lineCap = "round";
+  ctx.beginPath();
+  RIVER.forEach(([rx, ry], i) => i ? ctx.lineTo(px(rx), py(ry)) : ctx.moveTo(px(rx), py(ry)));
+  ctx.stroke();
+  /* roads */
+  ctx.strokeStyle = nightF > 0.5 ? "rgba(253,246,236,0.55)" : "#e6d2ac";
+  ctx.lineWidth = 2.6;
+  for (const road of ROADS) {
+    ctx.beginPath();
+    road.forEach(([rx, ry], i) => i ? ctx.lineTo(px(rx), py(ry)) : ctx.moveTo(px(rx), py(ry)));
+    ctx.stroke();
+  }
+  /* golden route to nearest flame */
+  const target = nearestFlame();
+  if (target) {
+    ctx.strokeStyle = "#d9a441"; ctx.lineWidth = 2.4;
+    ctx.setLineDash([5, 5]); ctx.lineDashOffset = -timeNow * 18;
+    ctx.beginPath(); ctx.moveTo(px(player.x), py(player.y));
+    ctx.lineTo(px(target.x), py(target.y)); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  /* remaining flames */
+  for (const fl of flames) {
+    if (fl.taken) continue;
+    ctx.fillStyle = "#e8a24d";
+    ctx.beginPath(); ctx.arc(px(fl.x), py(fl.y), 3, 0, TAU); ctx.fill();
+  }
+  /* landmark markers + labels */
+  ctx.font = "600 10.5px Georgia, serif";
+  for (const lm of LANDMARKS) {
+    const lx = px(lm.x), ly = py(lm.y);
+    ctx.fillStyle = visited.has(lm.id) ? "#d97a68" : "#fdf6ec";
+    ctx.strokeStyle = "#8a6f57"; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.arc(lx, ly, 4.4, 0, TAU); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = nightF > 0.5 ? "#fdf6ec" : PAL.ink;
+    ctx.textAlign = "center";
+    ctx.fillText(lm.short, lx, ly - 11);
+  }
+  /* player pulse */
+  const pulse = 5 + Math.sin(timeNow * 3.4) * 1.8;
+  ctx.fillStyle = "rgba(217,122,104,0.35)";
+  ctx.beginPath(); ctx.arc(px(player.x), py(player.y), pulse + 5, 0, TAU); ctx.fill();
+  ctx.fillStyle = "#d97a68";
+  ctx.strokeStyle = "#fdf6ec"; ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.arc(px(player.x), py(player.y), 5, 0, TAU); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+function drawHUD() {
+  /* title card */
+  glassPanel(18, 16, 318, 74, 18);
+  ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  ctx.fillStyle = inkCol();
+  ctx.font = "700 25px Georgia, 'Times New Roman', serif";
+  ctx.fillText("LANTERN VALE", 38, 42);
+  ctx.fillStyle = softCol();
+  ctx.font = "italic 13.5px Georgia, serif";
+  ctx.fillText("The Lantern Festival Adventure", 38, 68);
+  const hh = Math.floor(dayTime), mm = Math.floor((dayTime - hh) * 60);
+  ctx.fillStyle = inkCol();
+  ctx.font = "700 16px Georgia, serif";
+  ctx.textAlign = "right";
+  ctx.fillText((nightF > 0.5 ? "☾ " : "☀ ") +
+               String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0"), 318, 42);
+
+  /* quest panel */
+  const qx = 18, qy = 104, qw = 318, qh = 158;
+  glassPanel(qx, qy, qw, qh, 18);
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#c97b4d";
+  ctx.font = "700 13px Georgia, serif";
+  ctx.fillText("✦  FESTIVAL QUESTS", qx + 20, qy + 24);
+  const quests = [
+    { label: "Gather the festival flames", now: flamesTaken, total: 12 },
+    { label: "Visit every landmark", now: visited.size, total: 8 },
+    { label: "Light the Great Lantern", now: greatLanternLit ? 1 : 0, total: 1,
+      note: greatLanternLit ? "lit ✦" : "at the shrine" },
+  ];
+  quests.forEach((q, i) => {
+    const ry = qy + 56 + i * 38;
+    const done = q.now >= q.total;
+    ctx.strokeStyle = done ? "#7fa58c" : softCol(); ctx.lineWidth = 1.8;
+    roundedRect(ctx, qx + 20, ry - 10, 20, 20, 6); ctx.stroke();
+    if (done) {
+      ctx.strokeStyle = "#7fa58c"; ctx.lineWidth = 2.6; ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(qx + 24, ry); ctx.lineTo(qx + 29, ry + 5); ctx.lineTo(qx + 37, ry - 6);
+      ctx.stroke();
+    }
+    ctx.fillStyle = inkCol();
+    ctx.font = "600 15.5px Georgia, serif";
+    ctx.fillText(q.label, qx + 52, ry - 4);
+    ctx.textAlign = "right";
+    ctx.fillStyle = softCol();
+    ctx.font = "600 13px Georgia, serif";
+    ctx.fillText(q.note || (q.now + " / " + q.total), qx + qw - 20, ry - 4);
+    ctx.textAlign = "left";
+    /* progress thread */
+    ctx.fillStyle = nightF > 0.5 ? "rgba(253,246,236,0.22)" : "rgba(160,130,110,0.3)";
+    roundedRect(ctx, qx + 52, ry + 8, qw - 72, 5, 2.5); ctx.fill();
+    ctx.fillStyle = done ? "#7fa58c" : "#e8a24d";
+    const fw = (qw - 72) * clamp(q.now / q.total, 0, 1);
+    if (fw > 4) { roundedRect(ctx, qx + 52, ry + 8, fw, 5, 2.5); ctx.fill(); }
+  });
+
+  /* minimap */
+  drawMinimap(viewW - 252, 16, 234, 196);
+
+  /* location banner */
+  if (banner && timeNow < banner.until) {
+    const fade = clamp((banner.until - timeNow) / 0.7, 0, 1);
+    ctx.save(); ctx.globalAlpha = fade;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.strokeStyle = "rgba(253,246,236,0.85)"; ctx.lineWidth = 1.6;
+    const label = banner.name.toUpperCase();
+    ctx.font = "700 34px Georgia, serif";
+    const tw = ctx.measureText(label).width;
+    ctx.beginPath();
+    ctx.moveTo(viewW / 2 - tw / 2 - 76, 64); ctx.lineTo(viewW / 2 - tw / 2 - 22, 64);
+    ctx.moveTo(viewW / 2 + tw / 2 + 22, 64); ctx.lineTo(viewW / 2 + tw / 2 + 76, 64);
+    ctx.stroke();
+    ctx.shadowColor = "rgba(74,67,86,0.45)"; ctx.shadowBlur = 10;
+    ctx.fillStyle = "#fdf6ec";
+    ctx.fillText(label, viewW / 2, 64);
+    ctx.restore();
+  }
+
+  /* objective toast */
+  if (toast && timeNow < toast.until) {
+    const fade = clamp((toast.until - timeNow) / 0.6, 0, 1);
+    ctx.save(); ctx.globalAlpha = fade;
+    const w = Math.min(560, viewW - 80);
+    glassPanel(viewW / 2 - w / 2, viewH - 148, w, toast.sub ? 62 : 46, 20);
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = inkCol();
+    ctx.font = "600 17px Georgia, serif";
+    ctx.fillText(toast.text, viewW / 2, viewH - 148 + (toast.sub ? 22 : 23));
+    if (toast.sub) {
+      ctx.fillStyle = softCol();
+      ctx.font = "italic 13.5px Georgia, serif";
+      ctx.fillText(toast.sub, viewW / 2, viewH - 148 + 45);
+    }
+    ctx.restore();
+  }
+
+  /* dialogue card */
+  if (dialogue) {
+    const w = Math.min(600, viewW - 80), x = viewW / 2 - w / 2, y = viewH - 222;
+    glassPanel(x, y, w, 76, 18);
+    ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    ctx.fillStyle = "#c97b4d";
+    ctx.font = "700 14px Georgia, serif";
+    ctx.fillText(dialogue.npc.name.toUpperCase(), x + 24, y + 22);
+    ctx.fillStyle = inkCol();
+    ctx.font = "italic 16px Georgia, serif";
+    ctx.fillText("“" + dialogue.npc.lines[dialogue.line] + "”", x + 24, y + 50);
+  }
+
+  /* interact prompt */
+  let prompt = null;
+  if (dist2(player.x, player.y, 3710, 970) < 190 * 190 && !greatLanternLit)
+    prompt = flamesTaken >= 12 ? "E — Light the Great Lantern" : "E — The Great Lantern";
+  else if (!player.inBoat && dist2(player.x, player.y, boat.x, boat.y) < 210 * 210)
+    prompt = "E — Board the boat";
+  else if (player.inBoat) prompt = "E — Step ashore (near the bank)";
+  else for (const npc of NPCS)
+    if (dist2(player.x, player.y, npc.x, npc.y) < 150 * 150) { prompt = "E — Talk to " + npc.name; break; }
+  if (prompt && !dialogue) {
+    ctx.font = "600 14.5px Georgia, serif";
+    const w = ctx.measureText(prompt).width + 44;
+    glassPanel(viewW / 2 - w / 2, viewH - 196, w, 38, 19);
+    ctx.fillStyle = inkCol(); ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(prompt, viewW / 2, viewH - 177);
+  }
+
+  /* flame counter */
+  glassPanel(viewW - 168, viewH - 84, 150, 62, 18);
+  const fx = viewW - 128, fy = viewH - 53;
+  ctx.fillStyle = "#e8a24d";
+  ctx.beginPath();
+  ctx.moveTo(fx, fy - 19);
+  ctx.quadraticCurveTo(fx + 11, fy - 2, fx + 7, fy + 9);
+  ctx.quadraticCurveTo(fx, fy + 15, fx - 7, fy + 9);
+  ctx.quadraticCurveTo(fx - 11, fy - 2, fx, fy - 19);
+  ctx.fill();
+  ctx.fillStyle = "#ffe3a8";
+  ctx.beginPath(); ctx.ellipse(fx, fy + 4, 4.6, 7, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = inkCol();
+  ctx.font = "700 24px Georgia, serif";
+  ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  ctx.fillText(flamesTaken + " / 12", fx + 22, fy + 1);
+
+  /* controls hint */
+  const hint = "WASD move · Shift run · Click walk · Drag look · Wheel zoom · E interact · T time · H help";
+  ctx.font = "600 13.5px Georgia, serif";
+  const hw = ctx.measureText(hint).width + 44;
+  glassPanel(viewW / 2 - hw / 2, viewH - 56, hw, 38, 19);
+  ctx.fillStyle = softCol(); ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(hint, viewW / 2, viewH - 37);
+
+  /* help overlay */
+  if (helpOpen) {
+    ctx.fillStyle = "rgba(43,45,72,0.45)";
+    ctx.fillRect(0, 0, viewW, viewH);
+    const w = 520, h = 380, x = viewW / 2 - w / 2, y = viewH / 2 - h / 2;
+    glassPanel(x, y, w, h, 22);
+    ctx.textAlign = "center";
+    ctx.fillStyle = inkCol();
+    ctx.font = "700 26px Georgia, serif";
+    ctx.fillText("How to play", viewW / 2, y + 46);
+    ctx.font = "16px Georgia, serif";
+    ctx.fillStyle = softCol();
+    const lines = [
+      "Gather the twelve festival flames scattered across the vale.",
+      "Visit all eight landmarks, then light the Great Lantern",
+      "at Lantern Shrine (press E beside it).",
+      "",
+      "WASD / arrows — walk      Shift — run",
+      "Click — walk there         Drag — look around",
+      "Wheel — zoom               Space — recentre",
+      "E — talk, sail, light      T — spin the clock",
+      "",
+      "The golden thread always points to your nearest flame.",
+      "Press H to close.",
+    ];
+    lines.forEach((line, i) => ctx.fillText(line, viewW / 2, y + 92 + i * 26));
+  }
+}
+
+/* ---------------- scene presets (screenshots / sharing) ---------------- */
+function applyPreset() {
+  const q = new URLSearchParams(location.search);
+  const scene = q.get("scene");
+  const place = (x, y, zoom, time, camX, camY) => {
+    player.x = x; player.y = y;
+    cam.x = camX === undefined ? x : camX;
+    cam.y = camY === undefined ? y : camY;
+    cam.zoom = zoom; dayTime = time;
+  };
+  if (scene === "cover") {
+    place(2240, 1790, 0.45, 9.05); cam.panY = 54;
+    flames.slice(0, 3).forEach(f => f.taken = true); flamesTaken = 3;
+    banner = { name: "Ember Village", until: 1e9 };
+    showToast("Gather the twelve scattered festival flames!", "");
+    toast.until = 1e9;
+  } else if (scene === "shrine") {
+    place(3465, 1130, 0.46, 17.55, 3545, 880);
+    flames.slice(0, 7).forEach(f => f.taken = true); flamesTaken = 7;
+    ["windmill", "forest", "shrine"].forEach(id => visited.add(id));
+    banner = { name: "Lantern Shrine", until: 1e9 };
+    showToast("The Great Lantern waits above the lavender", "");
+    toast.until = 1e9;
+  } else if (scene === "harbor") {
+    place(3340, 2410, 0.46, 17.15, 3460, 2320);
+    player.inBoat = true; boat.x = player.x; boat.y = player.y;
+    flames.slice(0, 9).forEach(f => f.taken = true); flamesTaken = 9;
+    ["windmill", "harbor", "lake", "lighthouse"].forEach(id => visited.add(id));
+    banner = { name: "Mirror Lake", until: 1e9 };
+    showToast("Sail Mirror Lake toward Beacon Point", "");
+    toast.until = 1e9;
+  } else if (scene === "night") {
+    place(2240, 1790, 0.48, 21.05); cam.panY = 40;
+    flames.slice(0, 11).forEach(f => f.taken = true); flamesTaken = 11;
+    ["windmill", "peaks", "shrine", "forest", "harbor", "lighthouse", "lake"]
+      .forEach(id => visited.add(id));
+    banner = { name: "Ember Village", until: 1e9 };
+    const sable = NPCS[4];
+    sable.x = 2115; sable.y = 1725; sable.tx = sable.x; sable.ty = sable.y;
+    dialogue = { npc: sable, line: 1, until: 1e9 };
+  }
+  if (q.has("x")) { player.x = cam.x = parseFloat(q.get("x")); }
+  if (q.has("y")) { player.y = cam.y = parseFloat(q.get("y")); }
+  if (q.has("zoom")) cam.zoom = clamp(parseFloat(q.get("zoom")), 0.3, 1.15);
+  if (q.has("time")) dayTime = parseFloat(q.get("time")) % 24;
+  if (!scene && !q.has("x")) {
+    banner = { name: "Ember Village", until: 4.5 };
+    showToast("Gather the twelve scattered festival flames!",
+              "WASD to walk · follow the golden thread");
+  }
+}
+applyPreset();
+
+/* ---------------- main loop ---------------- */
+let lastStamp = performance.now();
+function frame(stamp) {
+  const dt = Math.min(0.05, (stamp - lastStamp) / 1000);
+  lastStamp = stamp;
+  update(dt);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawSky();
+  drawWorld();
+  drawHUD();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
